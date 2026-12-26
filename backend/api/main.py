@@ -28,12 +28,21 @@ from backend.api.schemas import (
     SinglePredictionResponse,
     StudentPdfBatchRequest,
     StudentPdfBatchResponse,
+    ClassSummaryRequest,
+    FollowupEventsRequest,
+    SendMonthlyEmailsRequest,
     StudentPdfReportRequest,
     StudentPdfReportResponse,
     SinglePredictRequest,
 )
 from backend.core.ai_reporter import AIReporterError, ReportGenerationRequest, generate_report
-from backend.core.config import POC_DISCLAIMER_AR, POC_DISCLAIMER_EN, get_settings
+from backend.core.config import (
+    POC_DISCLAIMER_AR,
+    POC_DISCLAIMER_EN,
+    PROD_CORS_ORIGINS,
+    PROD_CORS_ORIGIN_REGEX,
+    get_settings,
+)
 from backend.core.google_sheets import (
     AppsScriptTransport,
     GoogleSheetsCredentialError,
@@ -41,7 +50,14 @@ from backend.core.google_sheets import (
     GoogleSheetsService,
     GoogleSheetsUnavailableError,
 )
-from backend.core.pdf_reports import generate_report_text, render_student_pdf
+from backend.core.pdf_reports import (
+    ai_status,
+    generate_class_summary,
+    generate_report_text,
+    render_student_pdf,
+    report_number,
+)
+from backend.core.security import SecurityMiddleware
 from backend.core.interventions import (
     generate_student_improvement_plan,
     get_grounded_recommendations,
@@ -99,17 +115,20 @@ app = FastAPI(
         "Exposes Early/Late ML scoring, local explainability, Social Work & Behavioral Psychology grounded "
         "improvement plans, configurable PDPL-safe AI/local reports, and Google Sheets sync."
     ),
-    docs_url="/docs",
-    redoc_url="/redoc",
+    docs_url=None if settings.APP_ENV == "production" else "/docs",
+    redoc_url=None if settings.APP_ENV == "production" else "/redoc",
+    openapi_url=None if settings.APP_ENV == "production" else "/openapi.json",
 )
 
+_is_prod = settings.APP_ENV == "production"
+app.add_middleware(SecurityMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.CORS_ORIGINS,
-    allow_origin_regex=settings.CORS_ORIGIN_REGEX,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=PROD_CORS_ORIGINS if _is_prod else settings.CORS_ORIGINS,
+    allow_origin_regex=PROD_CORS_ORIGIN_REGEX if _is_prod else settings.CORS_ORIGIN_REGEX,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-API-Key"],
 )
 
 
@@ -130,9 +149,25 @@ async def _validation_error_handler(_request: Request, exc: RequestValidationErr
     return JSONResponse(
         status_code=422,
         content={
-            "detail": f"Request validation error: {exc.errors()}",
+            "detail": "Request validation error: "
+            + "; ".join(
+                f"{'.'.join(str(x) for x in e.get('loc', []))}: {e.get('msg', '')}"
+                for e in exc.errors()
+            ),
             "error_code": "VALIDATION_ERROR",
             "message_ar": "بيانات الطلب غير مكتملة أو خارج النطاق المسموح.",
+        },
+    )
+
+
+@app.exception_handler(Exception)
+async def _unhandled_error_handler(_request: Request, _exc: Exception) -> JSONResponse:
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "Internal server error.",
+            "error_code": "INTERNAL_ERROR",
+            "message_ar": "حدث خطأ داخلي في الخادم؛ حاول مرة أخرى.",
         },
     )
 
@@ -536,7 +571,10 @@ async def predict_upload(
     file: UploadFile = File(...),
     horizon: HorizonType = Form("early"),
 ) -> dict[str, Any]:
-    file_bytes = await file.read()
+    file_bytes = await file.read(settings.MAX_BODY_BYTES + 1)
+    if len(file_bytes) > settings.MAX_BODY_BYTES:
+        raise APIError(413, 'Uploaded file too large.', 'PAYLOAD_TOO_LARGE',
+                       'حجم الملف أكبر من الحد المسموح.')
     try:
         raw_df, fmt_info = parse_uploaded_file(file_bytes, file.filename or "upload.csv")
     except ValueError as exc:
@@ -646,10 +684,16 @@ def _build_student_pdf(
     from datetime import datetime, timezone
 
     student_id = str(student.get("student_id", "")).strip()
+    identity = {
+        "name": str(student.get("الاسم") or "").strip(),
+        "class_name": str(student.get("الفصل") or "").strip(),
+        "photo_url": str(student.get("صورة_الطالب") or "").strip(),
+    }
     clean = {
         k: v
         for k, v in student.items()
-        if k not in ("sync_status", "updated_at", "تقرير_PDF", "pdf_report_url")
+        if k not in ("sync_status", "updated_at", "تقرير_PDF", "pdf_report_url",
+                     "الاسم", "الفصل", "صورة_الطالب")
     }
     try:
         norm_df = normalize_student_payload(clean, horizon=horizon)
@@ -690,6 +734,7 @@ def _build_student_pdf(
         "meta": {
             "subject": clean.get("subject"),
             "G1": clean.get("G1"),
+            "G2": clean.get("G2"),
             "absences": clean.get("absences"),
             "failures": clean.get("failures"),
         },
@@ -710,7 +755,7 @@ def _build_student_pdf(
         deduped[s["month"]] = s
     deduped[month] = {**section, "text": text}
     sections = [deduped[k] for k in sorted(deduped)]
-    pdf_bytes = render_student_pdf(student_id, sections)
+    pdf_bytes = render_student_pdf(student_id, sections, identity=identity)
     try:
         saved = transport.save_student_pdf(
             student_id, base64.b64encode(pdf_bytes).decode("ascii")
@@ -718,6 +763,7 @@ def _build_student_pdf(
     except GoogleSheetsError as exc:
         raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
     return {
+        "report_number": report_number(student_id, month),
         "student_id": student_id,
         "month": month,
         "pdf_url": str(saved.get("pdf_url", "")),
@@ -779,6 +825,130 @@ def student_pdf_batch(req: StudentPdfBatchRequest) -> dict[str, Any]:
     return {"month": month, "generated": len(reports), "reports": reports, "errors": errors}
 
 
+
+@router.get("/reports/ai-status", tags=["Reports & AI"])
+def reports_ai_status() -> dict[str, Any]:
+    """Gemini diagnostic: key configured?, model, last error category.
+    Never returns the key itself."""
+    return ai_status()
+
+
+@router.post("/contacts/sync-access", tags=["Contacts & Email"])
+def contacts_sync_access() -> dict[str, Any]:
+    """Share Drive reports per جهات_الاتصال (parent=file, teacher/admin=folder)."""
+    transport = _require_transport()
+    try:
+        return transport.sync_contacts_access()
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+
+
+@router.post("/reports/send-monthly-emails", tags=["Contacts & Email"])
+def send_monthly_emails(req: SendMonthlyEmailsRequest) -> dict[str, Any]:
+    month = _validate_month(req.month)
+    if req.test_mode and not req.test_emails:
+        raise APIError(422, "test_mode requires test_emails.", "TEST_EMAILS_REQUIRED",
+                       "وضع التجربة يتطلب بريدًا تجريبيًا واحدًا على الأقل.")
+    transport = _require_transport()
+    try:
+        return transport.send_monthly_emails(month, req.test_mode, req.test_emails)
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+
+
+@router.post("/reports/class-summary", tags=["Reports & AI"])
+def class_summary(req: ClassSummaryRequest) -> dict[str, Any]:
+    """Aggregate-only Gemini executive summary for a class/cohort."""
+    month = _validate_month(req.month)
+    transport = _require_transport()
+    try:
+        records = transport.read_records("", "Students")
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+    if req.class_name:
+        records = [r for r in records
+                   if str(r.get("الفصل") or "").strip() == req.class_name.strip()]
+    clean_records = [
+        {k: v for k, v in r.items()
+         if k not in ("sync_status", "updated_at", "تقرير_PDF", "pdf_report_url",
+                      "الاسم", "الفصل", "صورة_الطالب")}
+        for r in records[:500]
+    ]
+    if not clean_records:
+        raise APIError(404, "No students found for summary.", "NO_STUDENTS",
+                       "لا يوجد طلاب لإنشاء الملخص.")
+    try:
+        norm_df = normalize_batch_payload(clean_records, horizon=req.horizon)
+        model, active_info, _ = get_model_and_info(req.horizon)
+        scored = score_dataframe(norm_df, model, active_info["features_used"])
+    except ValueError as exc:
+        raise APIError(422, f"Invalid student records: {exc}", "INVALID_STUDENT_PAYLOAD",
+                       "بيانات الطلاب في الشيت غير صالحة.") from exc
+    stats = {
+        "month": month,
+        "class_name": req.class_name or "الكل",
+        "total_students": int(len(scored)),
+        "high_risk_count": int((scored["risk_level"] == "High").sum()),
+        "medium_risk_count": int((scored["risk_level"] == "Medium").sum()),
+        "low_risk_count": int((scored["risk_level"] == "Low").sum()),
+        "avg_risk_percent": round(float(scored["risk_percent"].mean()), 1),
+        "avg_absences": round(float(pd.to_numeric(scored["absences"], errors="coerce").mean()), 1),
+        "avg_G1": round(float(pd.to_numeric(scored["G1"], errors="coerce").mean()), 1),
+    }
+    text, ai_used = generate_class_summary(stats, month)
+    return {"month": month, "stats": stats, "summary_ar": text, "ai_used": ai_used}
+
+
+@router.post("/reports/followup-events", tags=["Contacts & Email"])
+def followup_events(req: FollowupEventsRequest) -> dict[str, Any]:
+    """Create Google Calendar follow-ups for high-risk students (IDs only)."""
+    transport = _require_transport()
+    try:
+        records = transport.read_records("", "Students")
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+    clean_records = [
+        {k: v for k, v in r.items()
+         if k not in ("sync_status", "updated_at", "تقرير_PDF", "pdf_report_url",
+                      "الاسم", "الفصل", "صورة_الطالب")}
+        for r in records[:500]
+    ]
+    if not clean_records:
+        raise APIError(404, "No students found.", "NO_STUDENTS", "لا يوجد طلاب.")
+    try:
+        norm_df = normalize_batch_payload(clean_records, horizon=req.horizon)
+        model, active_info, _ = get_model_and_info(req.horizon)
+        scored = score_dataframe(norm_df, model, active_info["features_used"])
+        attrib = compute_local_attributions(
+            scored, model, active_info["features_used"], active_info["categorical_cols"])
+    except ValueError as exc:
+        raise APIError(422, f"Invalid student records: {exc}", "INVALID_STUDENT_PAYLOAD",
+                       "بيانات الطلاب في الشيت غير صالحة.") from exc
+    items: list[dict[str, Any]] = []
+    for idx, (_, row) in enumerate(scored.iterrows()):
+        if str(row["risk_level"]) != "High":
+            continue
+        drivers = get_top_drivers_list(
+            row, attrib["contrib_matrix"][idx], attrib["orig_features"],
+            unit_label=attrib["unit_label"], method_label=attrib["method_label"], top_k=3)
+        plan = generate_student_improvement_plan(row, horizon=req.horizon, top_drivers=drivers)
+        actions = plan.get("immediate_actions_48h") or []
+        first = actions[0].get("action_ar", "") if actions and isinstance(actions[0], dict) else ""
+        items.append({
+            "student_id": str(row["student_id"]),
+            "risk_percent": float(row["risk_percent"]),
+            "action_ar": str(first)[:300],
+        })
+    items.sort(key=lambda x: x["risk_percent"], reverse=True)
+    items = items[: req.limit]
+    if not items:
+        return {"created": 0, "skipped": 0, "message_ar": "لا يوجد طلاب خطورة عالية."}
+    try:
+        return transport.create_followup_events(items)
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+
+
 @router.get("/sources", tags=["Evidence & Alignment"])
 def get_sources() -> dict[str, Any]:
     manifest = load_sources_manifest()
@@ -823,7 +993,10 @@ async def sheets_import(request: Request) -> dict[str, Any]:
                 error_code="MISSING_FALLBACK_FILE",
                 message_ar="يجب إرفاق ملف CSV أو Excel في حقل 'file'.",
             )
-        file_bytes = await upload.read()
+        file_bytes = await upload.read(settings.MAX_BODY_BYTES + 1)
+        if len(file_bytes) > settings.MAX_BODY_BYTES:
+            raise APIError(413, 'Uploaded file too large.', 'PAYLOAD_TOO_LARGE',
+                           'حجم الملف أكبر من الحد المسموح.')
         horizon_raw = str(form.get("horizon", "early")).strip().lower()
         horizon: HorizonType = "late" if horizon_raw == "late" else "early"
         sheet_id = form.get("sheet_id")

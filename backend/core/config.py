@@ -72,6 +72,12 @@ DEFAULT_CORS_ORIGINS: list[str] = [
 ]
 
 CORS_ORIGIN_REGEX = r"https://.*\.(lovable\.app|lovableproject\.com|pages\.dev)$"
+# Production: only this project's Pages deployments + Lovable previews.
+PROD_CORS_ORIGIN_REGEX = (
+    r"https://(student-success-ai[a-z0-9-]*\.pages\.dev"
+    r"|[a-z0-9-]+\.(lovable\.app|lovableproject\.com))$"
+)
+PROD_CORS_ORIGINS: list[str] = ["https://student-success-ai-206.pages.dev"]
 
 DEFAULT_PROVIDER_MODELS: dict[str, str] = {
     "openai": "gpt-4o-mini",
@@ -93,7 +99,15 @@ class Settings(BaseSettings):
     )
 
     APP_NAME: str = "Riyadh Schools AI Student Success & Early Intervention API"
-    APP_VERSION: str = "2.0.0"
+    APP_VERSION: str = "2.1.0"
+    # Security: set APP_ENV=production on the host to disable /docs and
+    # restrict CORS; set APP_API_KEY to require X-API-Key on POST /api/v1/*.
+    APP_ENV: Literal["development", "production"] = "development"
+    APP_API_KEY: str = ""
+    RATE_LIMIT_PER_MINUTE: int = 120
+    MAX_BODY_BYTES: int = 8 * 1024 * 1024
+    # Public base URL used inside QR verification payloads (no personal data).
+    PUBLIC_BASE_URL: str = "https://student-success-ai-206.pages.dev"
 
     AI_PROVIDER: Literal[
         "local_fallback", "openai", "gemini", "anthropic", "openai_compatible"

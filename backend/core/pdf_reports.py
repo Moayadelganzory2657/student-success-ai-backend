@@ -12,6 +12,7 @@ the bundled IBM Plex Sans Arabic fonts (OFL, see assets/fonts/OFL.txt).
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import re
@@ -102,14 +103,17 @@ def _call_gemini(prompt: str) -> str | None:
                 )
                 if response.status_code < 400:
                     break
-                print(f"Gemini model {model} failed: HTTP {response.status_code} {response.text[:300]}")
+                _record_ai_error(f"http_{response.status_code}", model)
         if response is None or response.status_code >= 400:
             return None
         data = response.json()
         parts = data["candidates"][0]["content"]["parts"]
         text = "".join(p.get("text", "") for p in parts).strip()
+        if text:
+            _record_ai_success(model)
         return text or None
-    except Exception:
+    except Exception as exc:  # category only; never log key/prompt/body
+        _record_ai_error(type(exc).__name__, configured)
         return None
 
 
@@ -152,6 +156,169 @@ def generate_report_text(
     return _fallback_text(student, prediction, plan, month), False
 
 
+# ------------------------------------------------------------- AI status --
+
+_AI_STATUS: dict[str, Any] = {
+    "last_success_at": None,
+    "last_error_category": None,
+    "last_error_model": None,
+    "last_error_at": None,
+}
+
+
+def _record_ai_success(model: str) -> None:
+    _AI_STATUS["last_success_at"] = datetime.now(timezone.utc).isoformat()
+    _AI_STATUS["last_success_model"] = model
+
+
+def _record_ai_error(category: str, model: str) -> None:
+    _AI_STATUS["last_error_category"] = category
+    _AI_STATUS["last_error_model"] = model
+    _AI_STATUS["last_error_at"] = datetime.now(timezone.utc).isoformat()
+
+
+def ai_status() -> dict[str, Any]:
+    """Diagnostic for /reports/ai-status. Never includes the API key."""
+    settings = get_settings()
+    return {
+        "gemini_key_configured": bool(settings.GEMINI_API_KEY.strip()),
+        "configured_model": settings.GEMINI_MODEL.strip() or "gemini-2.5-flash",
+        "fallback_models": ["gemini-2.5-flash-lite", "gemini-2.0-flash"],
+        **_AI_STATUS,
+    }
+
+
+# ------------------------------------------------------- identity / QR --
+
+def report_number(student_id: str, month: str) -> str:
+    """Unique, non-sequential report number, e.g. RSA-202612-STU1001-4821."""
+    digest = hashlib.sha256(f"{student_id}|{month}".encode()).hexdigest()
+    suffix = int(digest[:8], 16) % 9000 + 1000
+    return f"RSA-{month.replace('-', '')}-{student_id.replace('-', '')}-{suffix}"
+
+
+def _initials(name: str, student_id: str) -> str:
+    words = [w for w in re.split(r"\s+", (name or "").strip()) if w]
+    if words:
+        return "".join(w[0] for w in words[:2])
+    return student_id.replace("STU-", "")[:2] or "ط"
+
+
+def make_avatar_png(name: str, student_id: str, size: int = 480) -> bytes:
+    """Professional illustrated avatar: brand gradient, subtle pattern,
+    Arabic initials. Deterministic per student; no real photo needed."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    digest = hashlib.sha256(student_id.encode()).digest()
+    palettes = [((9, 24, 48), (13, 148, 136)), ((15, 37, 71), (99, 102, 241)),
+                ((9, 24, 48), (20, 184, 166)), ((21, 48, 91), (13, 148, 136))]
+    top, bottom = palettes[digest[0] % len(palettes)]
+    img = Image.new("RGB", (size, size), top)
+    draw = ImageDraw.Draw(img, "RGBA")
+    for y in range(size):
+        ratio = y / size
+        draw.line([(0, y), (size, y)], fill=tuple(
+            int(top[i] + (bottom[i] - top[i]) * ratio) for i in range(3)))
+    # subtle diagonal pattern + soft circles
+    for offset in range(-size, size, 64):
+        draw.line([(offset, size), (offset + size, 0)], fill=(255, 255, 255, 14), width=10)
+    draw.ellipse([size * 0.62, -size * 0.18, size * 1.18, size * 0.38], fill=(255, 255, 255, 26))
+    draw.ellipse([-size * 0.2, size * 0.68, size * 0.3, size * 1.18], fill=(255, 255, 255, 20))
+    # head/shoulders silhouette
+    cx = size / 2
+    draw.ellipse([cx - size * 0.16, size * 0.30, cx + size * 0.16, size * 0.62],
+                 fill=(255, 255, 255, 235))
+    draw.pieslice([cx - size * 0.30, size * 0.58, cx + size * 0.30, size * 1.12],
+                  start=180, end=360, fill=(255, 255, 255, 235))
+    initials = _initials(name, student_id)
+    try:
+        font = ImageFont.truetype(str(FONT_BOLD), int(size * 0.17))
+    except Exception:
+        font = ImageFont.load_default()
+    bbox = draw.textbbox((0, 0), initials, font=font)
+    draw.text(((size - (bbox[2] - bbox[0])) / 2 - bbox[0],
+               size * 0.06 - bbox[1]), initials, font=font, fill=(255, 255, 255, 255))
+    buffer = io.BytesIO()
+    img.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def fetch_photo_png(url: str) -> bytes | None:
+    """Fetch a student photo only from Google Drive / googleusercontent
+    over HTTPS (SSRF guard), size-capped, image-magic validated."""
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url or "")
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not (
+        host == "drive.google.com" or host.endswith(".googleusercontent.com")
+    ):
+        return None
+    fetch_url = url
+    match = re.search(r"/file/d/([A-Za-z0-9_-]+)", url)
+    if match:
+        fetch_url = f"https://drive.google.com/uc?export=download&id={match.group(1)}"
+    try:
+        with httpx.Client(timeout=20.0, follow_redirects=True) as client:
+            response = client.get(fetch_url)
+        content = response.content
+        if response.status_code >= 400 or len(content) > 3 * 1024 * 1024:
+            return None
+        if content[:8] == b"\x89PNG\r\n\x1a\n" or content[:3] == b"\xff\xd8\xff":
+            return content
+    except Exception:
+        return None
+    return None
+
+
+def student_photo_png(identity: dict[str, Any] | None, student_id: str) -> bytes:
+    identity = identity or {}
+    photo_url = str(identity.get("photo_url") or "").strip()
+    if photo_url:
+        fetched = fetch_photo_png(photo_url)
+        if fetched:
+            return fetched
+    return make_avatar_png(str(identity.get("name") or ""), student_id)
+
+
+def make_qr_png(payload: str, size: int = 360) -> bytes:
+    import qrcode
+
+    qr = qrcode.QRCode(border=1, box_size=10)
+    qr.add_data(payload)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="#091830", back_color="white").convert("RGB")
+    img = img.resize((size, size))
+    buffer = io.BytesIO()
+    img.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def generate_class_summary(stats: dict[str, Any], month: str) -> tuple[str, bool]:
+    """Gemini executive class summary from aggregate stats only (no names)."""
+    prompt = (
+        "أنت مستشار تربوي في مدارس الرياض. اكتب ملخصًا تنفيذيًا شهريًا موجزًا "
+        f"لشهر {month} بالعربية المهنية اعتمادًا فقط على الإحصاءات المجمعة التالية، "
+        "دون اختراع أرقام ودون أسماء. الأقسام: ## الصورة العامة، ## أبرز المخاطر، "
+        "## توصيات الشهر القادم.\n" + json.dumps(stats, ensure_ascii=False)
+    )
+    text = _call_gemini(prompt)
+    if text:
+        return text, True
+    total = stats.get("total_students", 0)
+    high = stats.get("high_risk_count", 0)
+    avg = stats.get("avg_risk_percent", 0)
+    return (
+        "## الصورة العامة\n"
+        f"شمل التقييم {total} طالبًا في شهر {month}، بمتوسط نسبة خطورة {avg}%.\n"
+        "## أبرز المخاطر\n"
+        f"عدد الطلاب في مستوى الخطورة العالية {high} طالبًا ويحتاجون متابعة فردية.\n"
+        "## توصيات الشهر القادم\n"
+        "مراجعة خطط التدخل للطلاب عاليي الخطورة أسبوعيًا، ومتابعة الحضور والدرجات، "
+        "وإعادة القياس نهاية الشهر لمقارنة التقدم."
+    ), False
+
+
 # ------------------------------------------------------------------- PDF --
 
 
@@ -191,14 +358,20 @@ def _parse_sections(text: str) -> list[tuple[str, list[str]]]:
     return sections or [("ملخص الحالة", [str(text)])]
 
 
-def render_student_pdf(student_id: str, monthly_sections: list[dict[str, Any]]) -> bytes:
-    """Cover page + one new page per monthly section, brand-styled RTL."""
+def render_student_pdf(
+    student_id: str,
+    monthly_sections: list[dict[str, Any]],
+    identity: dict[str, Any] | None = None,
+    pdf_url: str = "",
+) -> bytes:
+    """Cover (photo/avatar + QR + report number) + one page per month."""
     from reportlab.lib import colors
     from reportlab.lib.enums import TA_CENTER, TA_RIGHT
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import ParagraphStyle
     from reportlab.lib.units import mm
     from reportlab.platypus import (
+        Image as RLImage,
         PageBreak,
         Paragraph,
         SimpleDocTemplate,
@@ -210,6 +383,16 @@ def render_student_pdf(student_id: str, monthly_sections: list[dict[str, Any]]) 
     font, font_bold = _register_fonts()
     sections = sorted(monthly_sections, key=lambda s: str(s.get("month", "")))
     generated = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    identity = identity or {}
+    student_name = str(identity.get("name") or "").strip()
+    class_name = str(identity.get("class_name") or "").strip()
+    latest_month = str(sections[-1].get("month", "")) if sections else generated[:7]
+    latest_report_no = report_number(student_id, latest_month)
+    photo_png = student_photo_png(identity, student_id)
+    verify_payload = pdf_url or (
+        f"{get_settings().PUBLIC_BASE_URL.rstrip('/')}/verify/{latest_report_no}"
+    )
+    qr_png = make_qr_png(verify_payload)
 
     def footer(canvas, doc):
         canvas.saveState()
@@ -219,7 +402,7 @@ def render_student_pdf(student_id: str, monthly_sections: list[dict[str, Any]]) 
         canvas.setFont(font, 8)
         canvas.drawCentredString(
             A4[0] / 2, 8 * mm,
-            _shape(f"مدارس الرياض — نظام نجاح الطلاب | تقرير سري للاستخدام التربوي الداخلي | {generated}"),
+            _shape(f"مدارس الرياض — نظام نجاح الطلاب | تقرير سري | {latest_report_no} | {generated}"),
         )
         canvas.setFont(font, 8)
         canvas.drawCentredString(A4[0] / 2, 3.8 * mm, _shape(f"صفحة {doc.page}"))
@@ -247,7 +430,9 @@ def render_student_pdf(student_id: str, monthly_sections: list[dict[str, Any]]) 
     cover = Table(
         [[Paragraph(_shape("مدارس الرياض"), title_style)],
          [Paragraph(_shape("نظام نجاح الطلاب — الإنذار المبكر والتدخل"), subtitle_style)],
-         [Paragraph(_shape(f"تقرير متابعة الطالب {student_id}"), subtitle_style)]],
+         [Paragraph(_shape(
+             f"تقرير متابعة الطالب {student_name} ({student_id})" if student_name
+             else f"تقرير متابعة الطالب {student_id}"), subtitle_style)]],
         colWidths=[170 * mm],
     )
     cover.setStyle(TableStyle([
@@ -256,11 +441,35 @@ def render_student_pdf(student_id: str, monthly_sections: list[dict[str, Any]]) 
         ("BOTTOMPADDING", (0, -1), (-1, -1), 22),
         ("LINEBELOW", (0, 0), (-1, 0), 2, colors.HexColor(TEAL_LIGHT)),
     ]))
-    story += [Spacer(1, 18 * mm), cover, Spacer(1, 14 * mm)]
+    story += [Spacer(1, 12 * mm), cover, Spacer(1, 8 * mm)]
+    identity_rows = [
+        [RLImage(io.BytesIO(photo_png), width=34 * mm, height=34 * mm),
+         Paragraph(_shape(
+             f"الاسم: {student_name or '—'}\n"
+             f"المعرّف: {student_id}\n"
+             f"الفصل: {class_name or '—'}\n"
+             f"رقم التقرير: {latest_report_no}\n"
+             "تقرير سري للاستخدام التربوي الداخلي وولي الأمر"), body),
+         RLImage(io.BytesIO(qr_png), width=30 * mm, height=30 * mm)],
+        ["", Paragraph(_shape("امسح رمز QR للتحقق من التقرير أو فتحه"), cell), ""],
+    ]
+    identity_table = Table(identity_rows, colWidths=[40 * mm, 88 * mm, 42 * mm])
+    identity_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(CANVAS)),
+        ("BOX", (0, 0), (-1, -1), 0.7, colors.HexColor("#d8e2ec")),
+        ("LINEBELOW", (0, 0), (-1, 0), 2, colors.HexColor(TEAL)),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("ALIGN", (0, 0), (0, 0), "CENTER"),
+        ("ALIGN", (2, 0), (2, 0), "CENTER"),
+        ("TOPPADDING", (0, 0), (-1, -1), 8),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+    ]))
+    story += [identity_table, Spacer(1, 8 * mm)]
     story.append(Paragraph(_shape("التقارير الشهرية المضمّنة في هذا الملف"), h1))
     rows = [[Paragraph(_shape("الشهر"), cell_bold),
              Paragraph(_shape("مستوى الخطورة"), cell_bold),
              Paragraph(_shape("نسبة الخطورة"), cell_bold),
+             Paragraph(_shape("رقم التقرير"), cell_bold),
              Paragraph(_shape("تاريخ الإنشاء"), cell_bold)]]
     for s in sections:
         level = str(s.get("risk_level", ""))
@@ -268,9 +477,10 @@ def render_student_pdf(student_id: str, monthly_sections: list[dict[str, Any]]) 
             Paragraph(_shape(str(s.get("month", ""))), cell),
             Paragraph(_shape(RISK_AR.get(level, level)), cell),
             Paragraph(_shape(f"{s.get('risk_percent', '—')}%"), cell),
+            Paragraph(_shape(report_number(student_id, str(s.get("month", "")))), cell),
             Paragraph(_shape(str(s.get("generated_at", ""))[:10]), cell),
         ])
-    table = Table(rows, colWidths=[42.5 * mm] * 4)
+    table = Table(rows, colWidths=[26 * mm, 30 * mm, 30 * mm, 52 * mm, 32 * mm])
     table.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(NAVY_2)),
         ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor(CANVAS)]),
@@ -287,11 +497,16 @@ def render_student_pdf(student_id: str, monthly_sections: list[dict[str, Any]]) 
     for s in sections:
         story.append(PageBreak())
         level = str(s.get("risk_level", ""))
+        month_no = report_number(student_id, str(s.get("month", "")))
         band = Table(
-            [[Paragraph(_shape(f"تقرير شهر {s.get('month', '')} — الطالب {student_id}"),
-                        ParagraphStyle("band", fontName=font_bold, fontSize=15, leading=21,
+            [[RLImage(io.BytesIO(photo_png), width=16 * mm, height=16 * mm),
+              Paragraph(_shape(
+                  f"تقرير شهر {s.get('month', '')} — "
+                  f"{student_name + ' (' + student_id + ')' if student_name else 'الطالب ' + student_id}"
+                  f"{' | الفصل ' + class_name if class_name else ''} | {month_no}"),
+                        ParagraphStyle("band", fontName=font_bold, fontSize=14, leading=20,
                                        textColor=colors.white, alignment=TA_RIGHT))]],
-            colWidths=[170 * mm],
+            colWidths=[20 * mm, 150 * mm],
         )
         band.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(NAVY_2)),
@@ -299,6 +514,7 @@ def render_student_pdf(student_id: str, monthly_sections: list[dict[str, Any]]) 
             ("TOPPADDING", (0, 0), (-1, -1), 10),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 10),
             ("RIGHTPADDING", (0, 0), (-1, -1), 12),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
         ]))
         story += [band, Spacer(1, 6 * mm)]
         meta = s.get("meta") or {}
@@ -314,6 +530,10 @@ def render_student_pdf(student_id: str, monthly_sections: list[dict[str, Any]]) 
              Paragraph(_shape(str(meta.get("failures", "—"))), cell),
              Paragraph(_shape("تاريخ الإنشاء"), cell_bold),
              Paragraph(_shape(str(s.get("generated_at", ""))[:10]), cell)],
+            [Paragraph(_shape("درجة الفترة الثانية G2"), cell_bold),
+             Paragraph(_shape(str(meta.get("G2", "—"))), cell),
+             Paragraph(_shape("رقم التقرير"), cell_bold),
+             Paragraph(_shape(month_no), cell)],
         ]
         meta_table = Table(meta_rows, colWidths=[42.5 * mm] * 4)
         meta_table.setStyle(TableStyle([

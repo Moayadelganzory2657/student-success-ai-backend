@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+STUDENT_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$"
+MONTH_PATTERN = r"^\d{4}-(0[1-9]|1[0-2])$"
 
 from backend.core.ai_reporter import AIConfig, AudienceType, HorizonType, LanguageType
 
@@ -140,7 +143,7 @@ class SinglePredictionResponse(BaseModel):
 
 class BatchPredictRequest(BaseModel):
     horizon: HorizonType = "early"
-    students: list[dict[str, Any]] = Field(default_factory=list)
+    students: list[dict[str, Any]] = Field(default_factory=list, max_length=500)
 
 
 class ScoredStudentResult(BaseModel):
@@ -186,7 +189,7 @@ class ReportRequestSchema(BaseModel):
     audience: AudienceType = "management"
     language: LanguageType = "ar"
     horizon: HorizonType = "early"
-    student_ids: list[str] | None = None
+    student_ids: list[str] | None = Field(default=None, max_length=500)
     student_payload: dict[str, Any] | None = None
     students: list[dict[str, Any]] | None = None
     cohort_summary: dict[str, Any] | None = None
@@ -251,12 +254,13 @@ class SheetsExportResponse(BaseModel):
 
 
 class StudentPdfReportRequest(BaseModel):
-    student_id: str
-    month: str | None = None  # YYYY-MM; defaults to current month
+    student_id: str = Field(pattern=STUDENT_ID_PATTERN)
+    month: str | None = Field(default=None, pattern=MONTH_PATTERN)
     horizon: HorizonType = "early"
 
 
 class StudentPdfReportResponse(BaseModel):
+    report_number: str = ""
     student_id: str
     month: str
     pdf_url: str
@@ -267,9 +271,9 @@ class StudentPdfReportResponse(BaseModel):
 
 
 class StudentPdfBatchRequest(BaseModel):
-    month: str | None = None
+    month: str | None = Field(default=None, pattern=MONTH_PATTERN)
     horizon: HorizonType = "early"
-    limit: int = 50
+    limit: int = Field(default=50, ge=1, le=50)
 
 
 class StudentPdfBatchResponse(BaseModel):
@@ -277,3 +281,32 @@ class StudentPdfBatchResponse(BaseModel):
     generated: int
     reports: list[StudentPdfReportResponse]
     errors: list[dict[str, str]] = Field(default_factory=list)
+
+
+# --- Contacts / email / AI extras ------------------------------------------
+
+class SendMonthlyEmailsRequest(BaseModel):
+    month: str | None = Field(default=None, pattern=MONTH_PATTERN)
+    test_mode: bool = True
+    test_emails: list[str] = Field(default_factory=list, max_length=10)
+
+    @field_validator("test_emails")
+    @classmethod
+    def _valid_emails(cls, value: list[str]) -> list[str]:
+        import re
+
+        for email in value:
+            if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email.strip()):
+                raise ValueError(f"invalid email: {email}")
+        return [e.strip().lower() for e in value]
+
+
+class ClassSummaryRequest(BaseModel):
+    month: str | None = Field(default=None, pattern=MONTH_PATTERN)
+    horizon: HorizonType = "early"
+    class_name: str | None = Field(default=None, max_length=64)
+
+
+class FollowupEventsRequest(BaseModel):
+    horizon: HorizonType = "early"
+    limit: int = Field(default=25, ge=1, le=50)

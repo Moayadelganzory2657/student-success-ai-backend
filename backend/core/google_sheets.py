@@ -277,6 +277,26 @@ class AppsScriptTransport:
             "save_student_pdf", student_id=student_id, pdf_base64=pdf_base64
         )
 
+    # -- Contacts / access / email / calendar -----------------------------
+    def upsert_contacts(self, contacts: list[dict[str, Any]]) -> dict[str, Any]:
+        return self._post("upsert_contacts", contacts=contacts)
+
+    def sync_contacts_access(self) -> dict[str, Any]:
+        return self._post("sync_contacts_access")
+
+    def send_monthly_emails(
+        self, month: str, test_mode: bool, test_emails: list[str]
+    ) -> dict[str, Any]:
+        return self._post(
+            "send_monthly_emails",
+            month=month,
+            test_mode=test_mode,
+            test_emails=test_emails,
+        )
+
+    def create_followup_events(self, items: list[dict[str, Any]]) -> dict[str, Any]:
+        return self._post("create_followup_events", items=items)
+
 
 def _plan_payloads(plans_by_id: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     """Flatten improvement plans into the Code.gs upsertPlans_ row shape."""
