@@ -207,7 +207,8 @@ class ReportGenerationResponse(BaseModel):
 class SheetsStatusResponse(BaseModel):
     gspread_installed: bool
     credentials_configured: bool
-    mode: Literal["credentialed", "local_fallback"]
+    webhook_configured: bool = False
+    mode: Literal["credentialed", "local_fallback", "apps_script"]
     message_ar: str
     message_en: str
 
@@ -221,7 +222,7 @@ class SheetsImportRequest(BaseModel):
 
 
 class SheetsImportResponse(BaseModel):
-    mode: Literal["credentialed", "local_fallback"]
+    mode: Literal["credentialed", "local_fallback", "apps_script"]
     source_format: str
     rows_imported: int
     validation: dict[str, Any]
@@ -240,7 +241,7 @@ class SheetsExportRequest(BaseModel):
 
 
 class SheetsExportResponse(BaseModel):
-    mode: Literal["credentialed", "local_fallback"]
+    mode: Literal["credentialed", "local_fallback", "apps_script"]
     rows_synced: int
     worksheet_name: str
     csv_fallback_base64: str | None = None

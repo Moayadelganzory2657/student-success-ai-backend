@@ -4,9 +4,14 @@ services:
     runtime: python
     pythonVersion: "3.12.3"
     plan: free
-    buildCommand: pip install -r "11_التوثيق_والتشغيل/requirements.txt"
+    buildCommand: pip install -r requirements-api.txt
     startCommand: uvicorn backend.api.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /api/v1/health
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.3
+      # Apps Script Web App /exec URL + shared SYNC_TOKEN (set in Render dashboard)
+      - key: APPS_SCRIPT_WEBHOOK_URL
+        sync: false
+      - key: APPS_SCRIPT_SYNC_TOKEN
+        sync: false

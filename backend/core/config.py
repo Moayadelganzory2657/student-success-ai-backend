@@ -68,9 +68,10 @@ DEFAULT_CORS_ORIGINS: list[str] = [
     "http://127.0.0.1:3000",
     "http://localhost:8501",
     "http://127.0.0.1:8501",
+    "https://student-success-ai-206.pages.dev",
 ]
 
-CORS_ORIGIN_REGEX = r"https://.*\.(lovable\.app|lovableproject\.com)$"
+CORS_ORIGIN_REGEX = r"https://.*\.(lovable\.app|lovableproject\.com|pages\.dev)$"
 
 DEFAULT_PROVIDER_MODELS: dict[str, str] = {
     "openai": "gpt-4o-mini",
@@ -103,6 +104,11 @@ class Settings(BaseSettings):
 
     GOOGLE_SHEETS_CREDENTIALS_PATH: str = ""
     GOOGLE_SHEETS_CREDENTIALS_JSON: str = ""
+
+    # Apps Script Web App webhook (preferred Sheets sync transport).
+    # Set both in the host environment (e.g. Render); never hardcode values.
+    APPS_SCRIPT_WEBHOOK_URL: str = ""
+    APPS_SCRIPT_SYNC_TOKEN: str = ""
 
     CORS_ORIGINS: list[str] = Field(default_factory=lambda: list(DEFAULT_CORS_ORIGINS))
     CORS_ORIGIN_REGEX: str = CORS_ORIGIN_REGEX

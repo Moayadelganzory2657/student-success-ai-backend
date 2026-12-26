@@ -1,0 +1,15 @@
+# Slim production requirements for the FastAPI backend only (Render Free / Docker).
+# Derived from actual runtime imports in backend/api + backend/core.
+# Excludes streamlit/plotly/matplotlib/docx/pptx/pymupdf/pytest (docs & UI tooling).
+fastapi==0.141.1
+uvicorn==0.52.4
+pydantic==2.13.5
+pydantic-settings==2.15.0
+python-multipart==0.0.32
+httpx==0.28.1
+pandas==3.0.5
+numpy==2.5.5
+scikit-learn==1.10.0
+scipy==1.18.1
+joblib==1.6.0
+openpyxl==3.1.5

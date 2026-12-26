@@ -1,4 +1,4 @@
-"""Google Sheets integration with lazy gspread imports, SheetTransport protocol, and CSV/Excel fallback."""
+"""Google Sheets integration: Apps Script webhook (preferred), lazy gspread, CSV/Excel fallback."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
+import httpx
 import pandas as pd
 
 from backend.core.config import get_settings
@@ -170,6 +171,136 @@ class GSpreadTransport:
         return len(rows)
 
 
+class AppsScriptTransport:
+    """Live Google Sheets transport via the bound Apps Script Web App webhook.
+
+    Contract (integration/Code.gs): POST JSON {"action": ..., "token": ...}
+    to the /exec URL; actions get_students / sync_predictions / upsert_students.
+    Apps Script answers through a redirect to script.googleusercontent.com,
+    so redirects must be followed. The token travels in the JSON body because
+    Apps Script web apps cannot read request headers.
+    """
+
+    MAX_ROWS_PER_REQUEST = 500  # mirrors CONFIG.maxRowsPerRequest in Code.gs
+
+    def __init__(self, webhook_url: str, sync_token: str, timeout: float = 60.0) -> None:
+        self._webhook_url = webhook_url.strip()
+        self._sync_token = sync_token.strip()
+        self._timeout = timeout
+
+    @classmethod
+    def from_settings(cls) -> "AppsScriptTransport | None":
+        settings = get_settings()
+        url = settings.APPS_SCRIPT_WEBHOOK_URL.strip()
+        token = settings.APPS_SCRIPT_SYNC_TOKEN.strip()
+        if url and token:
+            return cls(url, token)
+        return None
+
+    def _post(self, action: str, **payload: Any) -> dict[str, Any]:
+        body = {"action": action, "token": self._sync_token, "source": "fastapi_backend", **payload}
+        try:
+            with httpx.Client(follow_redirects=True, timeout=self._timeout) as client:
+                response = client.post(self._webhook_url, json=body)
+        except httpx.HTTPError as exc:
+            raise GoogleSheetsError(
+                f"Apps Script webhook unreachable: {exc}",
+                "تعذر الوصول إلى رابط مزامنة Google Sheets (Apps Script). تحقق من الرابط والاتصال.",
+                status_code=502,
+            ) from exc
+        if response.status_code >= 400:
+            raise GoogleSheetsError(
+                f"Apps Script webhook HTTP {response.status_code}",
+                "رفض خادم مزامنة Google Sheets الطلب. تحقق من نشر تطبيق الويب وصلاحياته.",
+                status_code=502,
+            )
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise GoogleSheetsError(
+                "Apps Script webhook returned a non-JSON response (check deployment access settings).",
+                "أعاد رابط المزامنة رداً غير صالح؛ تأكد أن تطبيق الويب منشور بوصول «أي شخص لديه الرابط».",
+                status_code=502,
+            ) from exc
+        if not isinstance(data, dict) or data.get("ok") is not True:
+            error = str(data.get("error", "unknown_error")) if isinstance(data, dict) else "unknown_error"
+            status = 401 if "unauthorized" in error else 502
+            raise GoogleSheetsError(
+                f"Apps Script webhook error: {error}",
+                "فشلت مزامنة Google Sheets عبر Apps Script"
+                + ("؛ توكن المزامنة غير صحيح." if status == 401 else "."),
+                status_code=status,
+            )
+        return data
+
+    def read_records(self, sheet_id: str, worksheet_name: str) -> list[dict[str, Any]]:
+        # The script is bound to one spreadsheet; sheet_id/worksheet are advisory.
+        records: list[dict[str, Any]] = []
+        offset = 0
+        while True:
+            data = self._post(
+                "get_students", offset=offset, limit=self.MAX_ROWS_PER_REQUEST
+            )
+            batch = data.get("students") or []
+            records.extend(batch)
+            if len(batch) < self.MAX_ROWS_PER_REQUEST:
+                return records
+            offset += len(batch)
+
+    def write_records(
+        self,
+        sheet_id: str,
+        worksheet_name: str,
+        rows: list[dict[str, Any]],
+        plans: list[dict[str, Any]] | None = None,
+    ) -> int:
+        synced = 0
+        for start in range(0, len(rows), self.MAX_ROWS_PER_REQUEST):
+            chunk = rows[start : start + self.MAX_ROWS_PER_REQUEST]
+            payload: dict[str, Any] = {"predictions": chunk}
+            if plans and start == 0:
+                payload["plans"] = plans[: self.MAX_ROWS_PER_REQUEST]
+            data = self._post("sync_predictions", **payload)
+            synced += int(data.get("inserted", 0)) + int(data.get("updated", 0))
+        return synced
+
+
+def _plan_payloads(plans_by_id: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Flatten improvement plans into the Code.gs upsertPlans_ row shape."""
+    payloads: list[dict[str, Any]] = []
+    for sid, plan in plans_by_id.items():
+        if not plan:
+            continue
+        actions = plan.get("immediate_actions_48h") or []
+        milestones = plan.get("weekly_milestones") or []
+        kpis = plan.get("measurable_kpis") or []
+        payloads.append(
+            {
+                "student_id": plan.get("student_id", sid),
+                "horizon": plan.get("horizon", "early"),
+                "priority": plan.get("priority_tier_ar", ""),
+                "executive_summary": plan.get("executive_summary_ar", ""),
+                "immediate_actions_48h": "؛ ".join(
+                    f"{a.get('role_ar', '')}: {a.get('action_ar', '')}".strip(": ")
+                    for a in actions
+                    if isinstance(a, dict)
+                ),
+                "weekly_milestones": "؛ ".join(
+                    f"أسبوع {m.get('week_number', '')}: {m.get('focus_ar', '')}"
+                    for m in milestones
+                    if isinstance(m, dict)
+                ),
+                "kpis": "؛ ".join(
+                    f"{k.get('metric_ar', '')}: {k.get('baseline', '')} ← {k.get('target', '')}"
+                    for k in kpis
+                    if isinstance(k, dict)
+                ),
+                "review_status": "Pending Review",
+            }
+        )
+    return payloads
+
+
 class LocalFallbackTransport:
     """In-memory / local CSV & Excel fallback transport for offline or non-credentialed workflows."""
 
@@ -233,9 +364,14 @@ class GoogleSheetsService:
         gspread_ok = is_gspread_installed()
         creds_info = parse_credentials_info(credentials_json)
         creds_ok = creds_info is not None
+        webhook_ok = AppsScriptTransport.from_settings() is not None
 
-        if self._injected_transport is not None or (gspread_ok and creds_ok):
-            mode: Literal["credentialed", "local_fallback"] = "credentialed"
+        if webhook_ok and self._injected_transport is None:
+            mode: Literal["credentialed", "local_fallback", "apps_script"] = "apps_script"
+            msg_en = "Google Sheets sync via Apps Script webhook is configured."
+            msg_ar = "مزامنة Google Sheets عبر Apps Script مفعلة وجاهزة."
+        elif self._injected_transport is not None or (gspread_ok and creds_ok):
+            mode = "credentialed"
             msg_en = (
                 "Google Sheets live sync is ready."
                 if sheet_id
@@ -260,7 +396,10 @@ class GoogleSheetsService:
 
         return {
             "gspread_installed": gspread_ok,
-            "credentials_configured": creds_ok or (self._injected_transport is not None),
+            "credentials_configured": creds_ok
+            or webhook_ok
+            or (self._injected_transport is not None),
+            "webhook_configured": webhook_ok,
             "mode": mode,
             "message_ar": msg_ar,
             "message_en": msg_en,
@@ -299,18 +438,24 @@ class GoogleSheetsService:
 
         creds_info = parse_credentials_info(credentials_json)
         use_live = False
+        live_mode: Literal["credentialed", "apps_script"] = "credentialed"
         transport: SheetTransport = self._local_transport
+        webhook = AppsScriptTransport.from_settings()
 
         if self._injected_transport is not None:
             use_live = True
             transport = self._injected_transport
+        elif webhook is not None:
+            use_live = True
+            live_mode = "apps_script"
+            transport = webhook
         elif creds_info is not None and is_gspread_installed() and (sheet_id or "").strip():
             use_live = True
             transport = GSpreadTransport(creds_info)
         elif not allow_fallback:
             raise GoogleSheetsUnavailableError(
-                "Google Sheets live sync unavailable (missing credentials, sheet_id, or gspread) and fallback disabled.",
-                "تعذر الاتصال بـ Google Sheets بسبب نقص بيانات الاعتماد أو معرف الجدول مع تعطيل البديل المحلي.",
+                "Google Sheets live sync unavailable (missing webhook/credentials, sheet_id, or gspread) and fallback disabled.",
+                "تعذر الاتصال بـ Google Sheets بسبب نقص إعدادات المزامنة أو معرف الجدول مع تعطيل البديل المحلي.",
             )
 
         raw_records = transport.read_records(sheet_id or "local_default", worksheet_name)
@@ -320,7 +465,7 @@ class GoogleSheetsService:
             diag["n_rows"] = 0
             diag["n_cols"] = 0
             return {
-                "mode": "credentialed" if use_live else "local_fallback",
+                "mode": live_mode if use_live else "local_fallback",
                 "source_format": "google_sheets" if use_live else "local_fallback_snapshot",
                 "rows_imported": 0,
                 "validation": _serialize_validation(diag),
@@ -329,11 +474,15 @@ class GoogleSheetsService:
 
         diag = validate_uploaded_df(raw_df, early_cols, late_cols)
         clean_df = _strip_pii_dataframe(raw_df)
+        clean_df = clean_df.drop(
+            columns=[c for c in ("sync_status", "updated_at") if c in clean_df.columns],
+            errors="ignore",
+        )
         if "student_id" not in clean_df.columns:
             clean_df.insert(0, "student_id", [f"GSH-{i:04d}" for i in range(1, len(clean_df) + 1)])
         records = clean_df.where(pd.notna(clean_df), None).to_dict(orient="records")
         return {
-            "mode": "credentialed" if use_live else "local_fallback",
+            "mode": live_mode if use_live else "local_fallback",
             "source_format": "google_sheets" if use_live else "local_fallback_snapshot",
             "rows_imported": len(records),
             "validation": _serialize_validation(diag),
@@ -387,25 +536,39 @@ class GoogleSheetsService:
 
         creds_info = parse_credentials_info(credentials_json)
         use_live = False
+        live_mode: Literal["credentialed", "apps_script"] = "credentialed"
         transport: SheetTransport = self._local_transport
+        webhook = AppsScriptTransport.from_settings()
 
         if self._injected_transport is not None:
             use_live = True
             transport = self._injected_transport
+        elif webhook is not None:
+            use_live = True
+            live_mode = "apps_script"
+            transport = webhook
         elif creds_info is not None and is_gspread_installed() and (sheet_id or "").strip():
             use_live = True
             transport = GSpreadTransport(creds_info)
         elif not allow_fallback:
             raise GoogleSheetsUnavailableError(
-                "Google Sheets export unavailable (missing credentials, sheet_id, or gspread) and fallback disabled.",
-                "تعذر التصدير إلى Google Sheets بسبب نقص بيانات الاعتماد أو معرف الجدول.",
+                "Google Sheets export unavailable (missing webhook/credentials, sheet_id, or gspread) and fallback disabled.",
+                "تعذر التصدير إلى Google Sheets بسبب نقص إعدادات المزامنة أو معرف الجدول.",
             )
 
-        rows_synced = transport.write_records(
-            sheet_id or "local_default", worksheet_name, export_rows
-        )
-        mode: Literal["credentialed", "local_fallback"] = (
-            "credentialed" if use_live else "local_fallback"
+        if isinstance(transport, AppsScriptTransport):
+            rows_synced = transport.write_records(
+                sheet_id or "apps_script",
+                worksheet_name,
+                export_rows,
+                plans=_plan_payloads(plans_by_id),
+            )
+        else:
+            rows_synced = transport.write_records(
+                sheet_id or "local_default", worksheet_name, export_rows
+            )
+        mode: Literal["credentialed", "local_fallback", "apps_script"] = (
+            live_mode if use_live else "local_fallback"
         )
         msg_ar = (
             f"تمت مزامنة {rows_synced} سجل طالب بنجاح مع ورقة '{worksheet_name}' في Google Sheets."
