@@ -1,0 +1,18 @@
+# Frontend (lives in its own repo: student-success-ai-frontend)
+frontend/
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Secrets & local env
+.env
+*.env
+*credentials*.json
+
+# OS noise
+.DS_Store
+Thumbs.db

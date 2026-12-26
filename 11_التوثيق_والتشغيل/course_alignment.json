@@ -1,0 +1,212 @@
+{
+  "course_name": "الذكاء الاصطناعي في منظمات الأعمال (MBA)",
+  "course_name_en": "Artificial Intelligence in Business Organizations (MBA)",
+  "institution": "الأكاديمية العربية للعلوم والتكنولوجيا والنقل البحري — كلية الدراسات العليا في إدارة الأعمال",
+  "instructor": "د. شريف محمد توفيق",
+  "instructor_en": "Dr. Sherif Mohamed Tawfik",
+  "academic_date": "2026-12-12",
+  "researcher_profile": {
+    "undergraduate_degree": "بكالوريوس خدمة اجتماعية بتقدير عام امتياز (B.A. in Social Work, Excellent with Honors)",
+    "graduate_program": "ماجستير إدارة الأعمال (MBA)",
+    "domain_synthesis": "دمج مناهج الخدمة الاجتماعية وعلم النفس السلوكي مع التحول الرقمي وتعلم الآلة والذكاء الاصطناعي الوكيلي في قطاع التعليم (مجموعة مدارس الرياض)"
+  },
+  "learning_agentic_ai_4stage_workflow": [
+    {
+      "stage_id": "stage_1_perception",
+      "stage_ar": "1. الإدراك والذاكرة المحدودة (Perception & Limited Memory AI)",
+      "stage_en": "1. Perception & Limited Memory AI Telemetry",
+      "course_refs": [
+        "lect_2.pptx (Slides 26-35: Big Data 3Vs & Real-Time Risk Detection)",
+        "lect_3_arabic.pptx (Slide 22: Limited Memory AI)",
+        "lect_4_new_arabic.pptx (Slides 9-11, 30-35: World Model & Perception)"
+      ],
+      "project_implementation": "استقبال وتنظيف وتوحيد بيانات الطالب (32 سمة في النمط المبكر دون G2/G3، و33 سمة في النمط المتأخر دون G3) عبر CSV/Excel أو الإدخال السلس أو Google Sheets مع إخفاء الهوية وفق PDPL."
+    },
+    {
+      "stage_id": "stage_2_planning",
+      "stage_ar": "2. وحدة التخطيط والتوجيه بالمنفعة والأهداف (Planning & Utility-Based Risk Tiering)",
+      "stage_en": "2. Planning & Utility-Based Risk Tiering",
+      "course_refs": [
+        "lect_4_new_arabic.pptx (Slides 12-17: Goal-Based & Utility-Based Agents)",
+        "lect_4_new_arabic.pptx (Slides 33-35: وحدة التخطيط في الذكاء الاصطناعي الوكيلي التعلّمي)",
+        "اجابة_اختبار_الميد_ترم_12_12_2026.pdf (Q7: وحدة التخطيط)"
+      ],
+      "project_implementation": "تقييم احتمالية التعثر (Logistic Regression للمبكر، Random Forest للمتأخر) وتطبيق دالة منفعة تعليمية غير متماثلة العتبات (Low < 0.35, Medium 0.35-0.65, High >= 0.65) ثم تحليل الدوافع المحلية وبناء خطة تحسين مخصصة مؤصلة علمياً."
+    },
+    {
+      "stage_id": "stage_3_execution",
+      "stage_ar": "3. وحدة التنفيذ واستخدام الأدوات (Execution & Tool Use)",
+      "stage_en": "3. Execution & Dynamic Tool Use",
+      "course_refs": [
+        "lect_4_new_arabic.pptx (Slides 4-6, 26-27, 34-35: Tool Use, APIs & Execution Unit)",
+        "lect_2.pptx (Slides 20-25: SaaS/PaaS Cloud Services)",
+        "اجابة_اختبار_الميد_ترم_12_12_2026.pdf (Q7: وحدة التنفيذ)"
+      ],
+      "project_implementation": "توليد خطة تحسين مباشرة لـ 48 ساعة و3 أسابيع، وتصدير تقارير الإدارة والأخصائيين عبر واجهات الذكاء الاصطناعي التوليدي أو البديل المحلي، ومزامنة النتائج عبر Google Sheets / FastAPI / Streamlit / React."
+    },
+    {
+      "stage_id": "stage_4_learning_feedback",
+      "stage_ar": "4. وحدة التعلّم والتأمل والرقابة البشرية (Learning, Reflective Evaluation & HITL)",
+      "stage_en": "4. Learning, Reflective Evaluation & Human-in-the-Loop",
+      "course_refs": [
+        "lect_3_arabic.pptx (Slides 4-5: Human vs. Machine Intelligence)",
+        "lect_4_new_arabic.pptx (Slides 18-22, 33-35, 38-39: Learning Element, Critic & Reflective Agents)",
+        "اجابة_اختبار_الميد_ترم_12_12_2026.pdf (Q7: وحدة التعلم المستمر)"
+      ],
+      "project_implementation": "حفظ مراجعات المرشد التربوي والأخصائي الاجتماعي (Pending Review / Approved / Modified / In Progress) وملاحظاته الميدانية، وتتبع مؤشرات الأداء القابلة للقياس (G2/G3 والغياب وساعات الاستذكار) لإعادة المعايرة البشرية المستمرة دون قرارات آلية إقصائية."
+    }
+  ],
+  "sources": [
+    {
+      "course_file": "lect_2.pptx",
+      "title_ar": "المحاضرة الثانية: الحوسبة السحابية والبيانات الضخمة",
+      "title_en": "Lecture 2: Cloud Computing and Big Data",
+      "slide_or_question_refs": [
+        "Slides 1-3 (Dynamic Provisioning)",
+        "Slides 6-10 (Scalability, Cost Efficiency, Central Storage, Cloud Security, Real-Time Response)",
+        "Slides 11-19 (NIST Cloud Model: Public, Private, Hybrid/Heterogeneous, Community Cloud)",
+        "Slides 20-25 (Service Models: IaaS, PaaS, SaaS)",
+        "Slides 26-35 (Big Data McKinsey 2011, Transactions + Interactions + Observations, 3Vs: Volume/Variety/Velocity, Real-Time Pros & Privacy Cons)"
+      ],
+      "concepts": [
+        "Hybrid Cloud",
+        "PaaS/SaaS",
+        "Cost Efficiency (CAPEX to OPEX)",
+        "Scalability",
+        "Cloud Security & Multi-Tenant Isolation",
+        "Big Data 3Vs (Volume, Variety, Velocity)",
+        "Real-Time Risk Detection",
+        "Data Privacy Concerns"
+      ],
+      "project_modules": [
+        "backend/api/main.py",
+        "backend/core/config.py",
+        "backend/core/google_sheets.py",
+        "frontend/",
+        "05_التطبيق/app.py",
+        "07_الجدوى_المالية/نموذج_الجدوى_المالية.xlsx",
+        "11_التوثيق_والتشغيل/دليل_النشر_Lovable_والإنتاج.md"
+      ],
+      "how_implemented": "تطبيق معمارية السحابة الهجينة (Hybrid Cloud): واجهة أمامية سحابية (Lovable React/Vite SaaS) وخادم خلفي سحابي (FastAPI PaaS) مع إبقاء بيانات الطلاب الحساسة محجوبة الهوية وفق نظام حماية البيانات الشخصية السعودي (PDPL) ومزودة ببديل محلي غير متصل للبيانات والملفات. كما تُعالج بيانات الطلاب وفق أبعاد البيانات الضخمة الثلاثة (الحجم والتنوع والسرعة: درجات أكاديمية + تفاعلات أسرية وسلوكية + سجلات غياب) للكشف اللحظي عن التعثر مع التحول من النفقات الرأسمالية (CAPEX) إلى التشغيلية (OPEX) كما يظهر في نموذج الجدوى المالية."
+    },
+    {
+      "course_file": "lect_3_arabic.pptx",
+      "title_ar": "المحاضرة الثالثة: الذكاء الاصطناعي — المفهوم والأنواع والذكاء البشري مقابل الآلة",
+      "title_en": "Lecture 3: Artificial Intelligence — Definitions, Human vs. Machine, and Taxonomy",
+      "slide_or_question_refs": [
+        "Slides 1-3 (AI Definition: Learning, Reasoning, Problem-Solving, Decision-Making)",
+        "Slides 4-5 (Human vs. Machine Intelligence: Strengths, Limitations & Empathy Gap)",
+        "Slides 6-8 (AI History: Turing Test 1950 to Modern ML/NLP)",
+        "Slides 11-15 (Narrow/Weak AI: Rule-Based vs. Data-Driven & Limitations)",
+        "Slides 21-26 (Functionality Taxonomy: Reactive, Limited Memory AI, Theory of Mind, Self-Aware AI)"
+      ],
+      "concepts": [
+        "Human vs. Machine Intelligence",
+        "Human-in-the-Loop (HITL)",
+        "Narrow/Weak AI (Rule-Based + Data-Driven)",
+        "Limited Memory AI",
+        "Theory of Mind Gap (Emotional & Social Context)"
+      ],
+      "project_modules": [
+        "04_نموذج_التعلم_الآلي/train_and_evaluate.py",
+        "04_نموذج_التعلم_الآلي/النموذج_المدرب/metrics_summary.json",
+        "backend/core/ml_engine.py",
+        "backend/core/interventions.py",
+        "05_التطبيق/app.py"
+      ],
+      "how_implemented": "الاعتراف بحدود الذكاء الاصطناعي الضيق (Narrow AI) وذكاء الذاكرة المحدودة (Limited Memory AI) الذي يتفوق في معالجة 32–33 متغيراً وتقديم تنبؤات احتمالية دقيقة (AUC 0.9324 للمبكر و0.9621 للمتأخر) لكنه يفتقر للتعاطف الإنساني وفهم السياق النفسي والأسري (Theory of Mind Gap). لذلك يجمع النظام بين التعلم الآلي المبني على البيانات (Data-Driven ML) ومحرك التوصيات المبني على القواعد المؤصلة في الخدمة الاجتماعية وعلم النفس (Rule-Based Grounded Interventions)، مع فرض حوكمة الإنسان في الحلقة (HITL) بحيث تبقى التنبؤات إشارات مساندة لمراجعة المرشد والأخصائي الاجتماعي وليست قرارات آلية."
+    },
+    {
+      "course_file": "lect_4_new_arabic.pptx",
+      "title_ar": "المحاضرة الرابعة: الذكاء الاصطناعي التوليدي مقابل وكلاء الذكاء الاصطناعي مقابل الذكاء الاصطناعي الوكيلي",
+      "title_en": "Lecture 4: Generative AI vs. AI Agents vs. Agentic AI",
+      "slide_or_question_refs": [
+        "Slides 1-6 (Generative AI vs. AI Agents & 14-Row LLM vs. Agents Comparison)",
+        "Slides 7-23 (Five Classical Agent Types: Simple Reflex, Model-Based, Goal-Based, Utility-Based, Learning Agents)",
+        "Slides 26-32 (Agentic AI: Autonomy, Planning, Tool Use, Long-Term Memory; Reactive vs. Deliberative)",
+        "Slides 33-35 (Learning Agentic AI Formula & Healthcare/Education Personalized Learning Examples)",
+        "Slides 36-40 (Collaborative Multi-Agent, Reflective Agents & Autonomy Levels)",
+        "Slides 41-44 (Business Domain Comparisons & Smart Executors vs. Autonomous Collaborators)"
+      ],
+      "concepts": [
+        "Generative AI (Report Drafting)",
+        "Utility-Based Agents (Asymmetric Risk Thresholds)",
+        "Learning Agents (4 Components: Learning, Performance, Critic, Problem Generator)",
+        "Learning Agentic AI (Planning + Execution + Learning Units)",
+        "Deliberative & Reflective Agents",
+        "Collaborative Multi-Agent Coordination"
+      ],
+      "project_modules": [
+        "backend/core/interventions.py",
+        "backend/core/ai_reporter.py",
+        "backend/core/google_sheets.py",
+        "backend/api/main.py",
+        "05_التطبيق/app.py",
+        "frontend/src/pages/ImprovementPlanPage.tsx",
+        "frontend/src/pages/ReportsPage.tsx"
+      ],
+      "how_implemented": "تطبيق دورة الذكاء الاصطناعي الوكيلي التعلّمي (Learning Agentic AI) المكونة من أربع مراحل مستلهمة مباشرة من مثال التعليم المخصص (شريحة 35): (1) الإدراك وتحليل مستوى الطالب، (2) وحدة التخطيط القائمة على دالة المنفعة غير المتماثلة للعتبات (0.35 / 0.65) لصياغة خطة تحسين مباشرة ومؤصلة علمياً، (3) وحدة التنفيذ واستخدام الأدوات عبر توليد التقارير التوليدية (OpenAI / Gemini / Anthropic / Local Fallback) ومزامنة Google Sheets وتوجيه المهام متعددة الأدوار (المرشد، الأخصائي الاجتماعي، المعلم، ولي الأمر)، و(4) وحدة التعلّم والتأمل عبر توثيق مراجعات المرشد ومراقبة مؤشرات الأداء بعد 3 أسابيع."
+    },
+    {
+      "course_file": "med_term_exam_12_12_2026.docx",
+      "title_ar": "اختبار منتصف الفصل الدراسي (الميد ترم — 12/12/2026)",
+      "title_en": "Mid-Term Exam Questions (Q1–Q7, 12/12/2026)",
+      "slide_or_question_refs": [
+        "Q1 (Targeted Marketing / Data-Driven Segmentation)",
+        "Q2 (IT Investment for Business Survival & Regulatory Compliance)",
+        "Q3 (Researcher Background: Social Work + MBA & Domain Application)",
+        "Q4 (Why Public Cloud Computing)",
+        "Q5 (Core Goal of Digital Transformation: Process Redesign & Value Creation)",
+        "Q6 (Multi-Tenant Cloud Security & Isolation)",
+        "Q7 (Learning Agentic AI 3-Unit Workflow & Objectives)"
+      ],
+      "concepts": [
+        "Targeted Segmentation vs. Mass Approach",
+        "Strategic IT Survival & PDPL Compliance",
+        "Social Work + MBA Interdisciplinary Synthesis",
+        "Cloud Cost/Speed/Scalability",
+        "Digital Transformation Value Creation",
+        "Multi-Tenant Isolation & Security",
+        "Learning Agentic AI (Planning, Execution, Learning)"
+      ],
+      "project_modules": [
+        "01_البحث_المؤسسي/01_دراسة_مجموعة_مدارس_الرياض.docx",
+        "02_الدراسات_السابقة/المصادر_النفسية_والاجتماعية/sources_manifest.json",
+        "06_الاستراتيجية/Riyadh_Schools_AI_Strategy_Report.docx",
+        "backend/core/interventions.py",
+        "backend/core/ai_reporter.py",
+        "backend/api/main.py"
+      ],
+      "how_implemented": "تُترجم أسئلة اختبار الميد ترم السبعة مباشرة إلى متطلبات معمارية وتشغيلية في المشروع: فالسؤال (1) يوجه التنبؤ نحو شرائح خطورة مخصصة بدلاً من التدخل العام، والسؤال (2) يبرر الاستثمار في الذكاء الاصطناعي والامتثال لـ PDPL كضرورة تنافسية لرؤية 2030، والسؤال (3) يربط خلفية الباحثة في الخدمة الاجتماعية وإدارة الأعمال مباشرة بمحرك التدخلات النفسية والاجتماعية، والأسئلة (4-6) تحكم معمارية النشر السحابي وعزل البيانات ومنع تسرب الهوية الشخصية، والسؤال (7) يؤسس هيكل خطة التحسين الوكيلية."
+    },
+    {
+      "course_file": "اجابة_اختبار_الميد_ترم_12_12_2026.pdf",
+      "title_ar": "الإجابة النموذجية لاختبار الميد ترم — الربط التطبيقي بخلفية الباحثة (12/12/2026)",
+      "title_en": "Model Mid-Term Exam Answer Sheet — Applied Synthesis (12/12/2026)",
+      "slide_or_question_refs": [
+        "Page 1 (Q1: Behavioral Segmentation & Reducing Waste)",
+        "Page 2 (Q2: Survival Examples & Regulatory Compliance)",
+        "Page 3 (Q3: B.A. Social Work Honors + MBA + CRM/Cloud/GenAI/Agents)",
+        "Page 4 (Q4: Public Cloud Cost Efficiency, Scalability, Speed, Focus)",
+        "Page 5 (Q5 & Q6: Value Creation & Virtual Isolation/Encryption/RBAC)",
+        "Pages 6-7 (Q7: Planning Unit, Execution/Tool Unit, Continuous Learning Unit & 4 Strategic Objectives)"
+      ],
+      "concepts": [
+        "B.A. Social Work + MBA Profile",
+        "CRM-Style Student Retention Pipeline",
+        "Virtual Isolation & Encryption (PDPL)",
+        "3-Unit Learning Agentic AI (Planning / Execution / Learning)",
+        "Reducing Operational Waste & Routine Burden"
+      ],
+      "project_modules": [
+        "02_الدراسات_السابقة/المصادر_النفسية_والاجتماعية/",
+        "backend/core/interventions.py",
+        "backend/core/ai_reporter.py",
+        "backend/core/google_sheets.py",
+        "05_التطبيق/app.py",
+        "frontend/"
+      ],
+      "how_implemented": "تُطبّق الإجابة النموذجية حرفياً نموذج الباحثة المقدم في السؤال الثالث والسابع: فكما تُوظّف الباحثة خلفيتها في الخدمة الاجتماعية وإدارة الأعمال لمتابعة العملاء عبر CRM والسحابة والذكاء التوليدي ووكيل المتابعة الذكي، يقوم النظام في مدارس الرياض بمتابعة الطلاب المعرضين للتعثر عبر ثلاث وحدات واضحة: وحدة التخطيط (تحليل العوامل الـ 32/33 وبناء خطة 3 أسابيع مؤصلة في الخدمة الاجتماعية وعلم النفس السلوكي)، وحدة التنفيذ (التقارير التوليدية والمزامنة مع Google Sheets)، ووحدة التعلّم المستمر (مراجعات المرشد وإغلاق حلقة التغذية الراجعة لتقليل العبء الروتيني على الكادر التربوي ورفع كفاءة التدخل المبكر)."
+    }
+  ]
+}

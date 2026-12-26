@@ -1,0 +1,415 @@
+{
+  "version": "1.0",
+  "generated_at": "2026-12-26T17:10:58.878793+00:00",
+  "verification_policy": "Every source was downloaded via HTTP 200 from an open-access URL, validated for %PDF- magic bytes and readable text via PyMuPDF, and hashed with SHA-256.",
+  "sources": [
+    {
+      "source_id": "SW-01",
+      "domain": "social_work",
+      "language": "en",
+      "title": "A Global Picture of School Social Work in 2013",
+      "title_ar": "صورة عالمية للخدمة الاجتماعية المدرسية (2013)",
+      "authors": [
+        "Marion Huxtable"
+      ],
+      "year": 2013,
+      "publisher": "International Network for School Social Work / ERIC (ED604915)",
+      "license": "Public Domain / Open Access (ERIC)",
+      "source_url": "https://archive.org/download/ERIC_ED604915/ED604915.pdf",
+      "local_file": "02_الدراسات_السابقة/المصادر_النفسية_والاجتماعية/SW-01_ERIC_Global_Picture_School_Social_Work_ED604915.pdf",
+      "file_format": "pdf",
+      "size_bytes": 233104,
+      "page_count": 16,
+      "sha256": "a70d29095001b667e8ed681202b45270212a5205d861997bc0674ca8990955e4",
+      "citation_apa": "Huxtable, M. (2013). A Global Picture of School Social Work in 2013. International Network for School Social Work / ERIC (ED604915). https://archive.org/download/ERIC_ED604915/ED604915.pdf",
+      "frameworks": [
+        {
+          "framework_id": "SW-SSW-ECO",
+          "name_en": "School Social Work Preventive & Attendance-Barrier Intervention",
+          "name_ar": "الخدمة الاجتماعية المدرسية الوقائية ومعالجة عوائق الانتظام الدراسي",
+          "key_principles": [
+            "Addressing multi-faceted social, family, and economic barriers before academic failure or dropout",
+            "Preventive whole-school programs combined with targeted case advocacy for chronically absent students",
+            "Bridging teachers, families, and community welfare services to restore readiness to learn"
+          ],
+          "risk_triggers": [
+            "absences",
+            "failures",
+            "schoolsup",
+            "famsup",
+            "high_risk"
+          ]
+        }
+      ]
+    },
+    {
+      "source_id": "SW-02",
+      "domain": "social_work",
+      "language": "en",
+      "title": "The School as a Setting for Social Work Services: Special Education Institute Series",
+      "title_ar": "المدرسة كبيئة لتقديم خدمات الخدمة الاجتماعية المدرسية",
+      "authors": [
+        "Larry D. Pool",
+        "Ralph Anderson"
+      ],
+      "year": 1967,
+      "publisher": "Iowa State Department of Public Instruction & University of Iowa School of Social Work / ERIC (ED021264)",
+      "license": "Public Domain (U.S. Office of Education / ERIC)",
+      "source_url": "https://archive.org/download/ERIC_ED021264/ERIC_ED021264.pdf",
+      "local_file": "02_الدراسات_السابقة/المصادر_النفسية_والاجتماعية/SW-02_ERIC_School_Social_Work_Services_ED021264.pdf",
+      "file_format": "pdf",
+      "size_bytes": 2062987,
+      "page_count": 66,
+      "sha256": "818f157cda3653ecfd3350cbe52444455f967d045fe96b5f0e99b532add2857b",
+      "citation_apa": "Pool, L. D., & Anderson, R. (Eds.). (1967). The School as a Setting for Social Work Services (ERIC ED021264). Iowa State Department of Public Instruction & University of Iowa School of Social Work. https://archive.org/download/ERIC_ED021264/ERIC_ED021264.pdf",
+      "frameworks": [
+        {
+          "framework_id": "SW-CASEWORK",
+          "name_en": "School Casework & Multidisciplinary Home-School Liaison",
+          "name_ar": "إدارة الحالة المدرسية والتنسيق متعدد التخصصات بين الأسرة والمدرسة",
+          "key_principles": [
+            "Linking student underachievement and behavioral distress to home-school ecological stressors",
+            "Structured social casework intake with parents/guardians to align expectations and emotional support",
+            "Coordinated teamwork among school social workers, classroom teachers, and pupil personnel specialists"
+          ],
+          "risk_triggers": [
+            "famrel",
+            "guardian",
+            "famsup",
+            "absences",
+            "failures"
+          ]
+        }
+      ]
+    },
+    {
+      "source_id": "SW-03",
+      "domain": "social_work",
+      "language": "en",
+      "title": "Mental Health in Schools: A Manual",
+      "title_ar": "الدليل الإرشادي للصحة النفسية والدعم النفسي الاجتماعي في المدارس (WHO EMRO)",
+      "authors": [
+        "World Health Organization Regional Office for the Eastern Mediterranean"
+      ],
+      "year": 2021,
+      "publisher": "World Health Organization (WHO EMRO, Cairo)",
+      "license": "CC BY-NC-SA 3.0 IGO",
+      "source_url": "https://applications.emro.who.int/docs/9789290225652-eng.pdf",
+      "local_file": "02_الدراسات_السابقة/المصادر_النفسية_والاجتماعية/SW-03_WHO_EMRO_Mental_Health_in_Schools_Manual.pdf",
+      "file_format": "pdf",
+      "size_bytes": 4969794,
+      "page_count": 112,
+      "sha256": "be368c6e53032e4eb9cbfe6575f0c3686ea13e675be9359c51c20ebae0c22c7d",
+      "citation_apa": "World Health Organization. Regional Office for the Eastern Mediterranean. (2021). Mental health in schools: A manual. WHO EMRO. https://applications.emro.who.int/docs/9789290225652-eng.pdf",
+      "frameworks": [
+        {
+          "framework_id": "SW-WHO-EMRO",
+          "name_en": "WHO EMRO Whole-School Psychosocial Support & Early Identification",
+          "name_ar": "نموذج منظمة الصحة العالمية (شرق المتوسط) للدعم النفسي الاجتماعي والاكتشاف المبكر في المدارس",
+          "key_principles": [
+            "Early identification of emotional, behavioral, and somatic distress signals in school-aged youth",
+            "Engaging parents as protective partners while reducing stigma and punitive responses",
+            "Tiered school-based psychosocial management and clear specialist referral pathways"
+          ],
+          "risk_triggers": [
+            "health",
+            "absences",
+            "goout",
+            "schoolsup",
+            "high_risk",
+            "medium_risk"
+          ]
+        }
+      ]
+    },
+    {
+      "source_id": "SW-04",
+      "domain": "social_work",
+      "language": "en",
+      "title": "Social Problems: Continuity and Change",
+      "title_ar": "المشكلات الاجتماعية: الاستمرارية والتغير (منظور النسق البيئي والشخص في البيئة)",
+      "authors": [
+        "Steven E. Barkan"
+      ],
+      "year": 2012,
+      "publisher": "Saylor Foundation / Flat World Knowledge",
+      "license": "CC BY-NC-SA 3.0",
+      "source_url": "https://resources.saylor.org/wwwresources/archived/site/textbooks/Social%20Problems%20-%20Continuity%20and%20Change.pdf",
+      "local_file": "02_الدراسات_السابقة/المصادر_النفسية_والاجتماعية/SW-04_Saylor_Social_Problems_Continuity_Change.pdf",
+      "file_format": "pdf",
+      "size_bytes": 15612720,
+      "page_count": 868,
+      "sha256": "914d8dcde44bad5435b6aad19ba5982ed21dd4f3862b41765794ae3200cf38da",
+      "citation_apa": "Barkan, S. E. (2012). Social problems: Continuity and change. Saylor Foundation. https://resources.saylor.org/wwwresources/archived/site/textbooks/Social%20Problems%20-%20Continuity%20and%20Change.pdf",
+      "frameworks": [
+        {
+          "framework_id": "SW-PIE-STRUCT",
+          "name_en": "Ecological Systems & Person-in-Environment (PIE) Equity Lens",
+          "name_ar": "منظور النسق البيئي والشخص في البيئة والعدالة التعليمية",
+          "key_principles": [
+            "Situating student academic risk within family socioeconomic resources, educational access, and neighborhood context",
+            "Compensating for structural barriers (home internet, parental schooling, travel burden) via school-provided resources",
+            "Avoiding victim-blaming by addressing systemic supports alongside individual student habits"
+          ],
+          "risk_triggers": [
+            "Medu",
+            "Fedu",
+            "address",
+            "internet",
+            "paid",
+            "higher",
+            "famrel"
+          ]
+        }
+      ]
+    },
+    {
+      "source_id": "SW-05",
+      "domain": "social_work",
+      "language": "ar",
+      "title": "دور الأسرة في التحصيل الدراسي للأبناء: دراسة ميدانية",
+      "title_ar": "دور الأسرة في التحصيل الدراسي للأبناء: دراسة ميدانية",
+      "authors": [
+        "د. أحمد بوسامي (Ahmed Boussami)"
+      ],
+      "year": 2022,
+      "publisher": "المركز الجهوي لمهن التربية والتكوين مراكش-أسفي / Zenodo (DOI: 10.5281/zenodo.7316494)",
+      "license": "CC BY 4.0",
+      "source_url": "https://zenodo.org/api/records/7316494/files/%D8%A8%D9%88%D8%B3%D8%A7%D9%85%D9%8A%20%D8%A7%D8%AD%D9%85%D8%AF.pdf/content",
+      "local_file": "02_الدراسات_السابقة/المصادر_النفسية_والاجتماعية/SW-05_Zenodo_Family_Role_Academic_Achievement_AR.pdf",
+      "file_format": "pdf",
+      "size_bytes": 2050676,
+      "page_count": 18,
+      "sha256": "e4757d86a368124a0a72ec4fe2cec50e1f501e6172ff60dba123b0cd57a8698a",
+      "citation_apa": "بوسامي، أحمد. (2022). دور الأسرة في التحصيل الدراسي للأبناء: دراسة ميدانية. المركز الجهوي لمهن التربية والتكوين مراكش-أسفي / Zenodo. https://doi.org/10.5281/zenodo.7316494",
+      "frameworks": [
+        {
+          "framework_id": "SW-AR-FAMILY",
+          "name_en": "Family Cohesion & Parental Academic Scaffolding Framework",
+          "name_ar": "إطار التماسك الأسري والمساندة الوالدية في التحصيل الدراسي",
+          "key_principles": [
+            "تأثير جودة العلاقات الأسرية (famrel) ومتابعة ولي الأمر (guardian) في استقرار الدافعية الدراسية",
+            "تفعيل الدعم الأسري المنظم (famsup) وتعويض فجوة المستوى التعليمي للوالدين بتواصل مدرسي موجه",
+            "بناء روتين استذكار منزلي هادئ يقلل التوتر الأسري ويرفع التحصيل"
+          ],
+          "risk_triggers": [
+            "famrel",
+            "famsup",
+            "Medu",
+            "Fedu",
+            "guardian",
+            "studytime"
+          ]
+        }
+      ]
+    },
+    {
+      "source_id": "BP-01",
+      "domain": "behavioral_psychology",
+      "language": "en",
+      "title": "Psychology 2e",
+      "title_ar": "علم النفس (الطبعة الثانية — OpenStax Psychology 2e)",
+      "authors": [
+        "Rose M. Spielman",
+        "William J. Jenkins",
+        "Marilyn D. Lovett"
+      ],
+      "year": 2020,
+      "publisher": "OpenStax, Rice University",
+      "license": "CC BY 4.0",
+      "source_url": "https://assets.openstax.org/oscms-prodcms/media/documents/Psychology2e_WEB.pdf",
+      "local_file": "02_الدراسات_السابقة/المصادر_النفسية_والاجتماعية/BP-01_OpenStax_Psychology_2e.pdf",
+      "file_format": "pdf",
+      "size_bytes": 57739919,
+      "page_count": 755,
+      "sha256": "2f08113c78127bc684922ad6a819db22bd4705ce9fcf28a07f36a2041b1474e2",
+      "citation_apa": "Spielman, R. M., Jenkins, W. J., & Lovett, M. D. (2020). Psychology 2e. OpenStax, Rice University. https://assets.openstax.org/oscms-prodcms/media/documents/Psychology2e_WEB.pdf",
+      "frameworks": [
+        {
+          "framework_id": "BP-CBT-LEARN",
+          "name_en": "Cognitive-Behavioral Reframing, Operant Reinforcement & Stress Coping",
+          "name_ar": "إعادة البناء المعرفي السلوكي والتعزيز الإجرائي والتكيف مع الضغوط",
+          "key_principles": [
+            "Using positive reinforcement and achievable micro-goals to replace learned helplessness after prior failures",
+            "Cognitive reframing of academic anxiety and test stress (G1/G2 drop) into controllable study behaviors",
+            "Addressing health, sleep, and substance/weekend habits through adaptive coping strategies"
+          ],
+          "risk_triggers": [
+            "G1",
+            "G2",
+            "failures",
+            "health",
+            "Dalc",
+            "Walc",
+            "high_risk"
+          ]
+        }
+      ]
+    },
+    {
+      "source_id": "BP-02",
+      "domain": "behavioral_psychology",
+      "language": "en",
+      "title": "Educational Psychology (Second Edition)",
+      "title_ar": "علم النفس التربوي (الطبعة الثانية — سيفيرت وسوتون)",
+      "authors": [
+        "Kelvin Seifert",
+        "Rosemary Sutton"
+      ],
+      "year": 2009,
+      "publisher": "Saylor Foundation / Global Text Project",
+      "license": "CC BY 3.0",
+      "source_url": "https://resources.saylor.org/wwwresources/archived/site/wp-content/uploads/2012/06/Educational-Psychology.pdf",
+      "local_file": "02_الدراسات_السابقة/المصادر_النفسية_والاجتماعية/BP-02_Seifert_Sutton_Educational_Psychology.pdf",
+      "file_format": "pdf",
+      "size_bytes": 6424158,
+      "page_count": 376,
+      "sha256": "cffbd435b6f63e4cd98296ce2df46a65b1899bc7760484eb90e7f37ab03445dc",
+      "citation_apa": "Seifert, K., & Sutton, R. (2009). Educational psychology (2nd ed.). Global Text Project / Saylor Foundation. https://resources.saylor.org/wwwresources/archived/site/wp-content/uploads/2012/06/Educational-Psychology.pdf",
+      "frameworks": [
+        {
+          "framework_id": "BP-SRL-MOTIV",
+          "name_en": "Self-Regulated Learning (SRL), Mastery Goals & Scaffolding",
+          "name_ar": "التعلّم المنظّم ذاتياً وأهداف الإتقان والسقالات التعليمية",
+          "key_principles": [
+            "Structuring weekly study time via goal-setting, self-monitoring, and spaced practice",
+            "Connecting daily classroom tasks to long-term higher-education aspirations (higher) via expectancy-value motivation",
+            "Targeted diagnostic scaffolding in high-failure subjects such as Mathematics"
+          ],
+          "risk_triggers": [
+            "studytime",
+            "G1",
+            "G2",
+            "higher",
+            "failures",
+            "subject"
+          ]
+        }
+      ]
+    },
+    {
+      "source_id": "BP-03",
+      "domain": "behavioral_psychology",
+      "language": "en",
+      "title": "Positive Behavioral Interventions and Supports (PBIS) Implementation Blueprint (Version 4)",
+      "title_ar": "الدليل التنفيذي للتدخلات والدعم السلوكي الإيجابي (PBIS الإصدار الرابع)",
+      "authors": [
+        "Center on Positive Behavioral Interventions and Supports (PBIS)",
+        "Robert Horner",
+        "George Sugai",
+        "Renee Bradley",
+        "Mohamed Soliman"
+      ],
+      "year": 2023,
+      "publisher": "Center on PBIS / U.S. Office of Special Education Programs (OSEP)",
+      "license": "Public Domain (U.S. Department of Education Grant H326S180001)",
+      "source_url": "https://cdn.prod.website-files.com/5d3725188825e071f1670246/65d7cd8c027b310aa6f686e7_PBIS-Implementation-Blueprint.pdf",
+      "local_file": "02_الدراسات_السابقة/المصادر_النفسية_والاجتماعية/BP-03_PBIS_Implementation_Blueprint.pdf",
+      "file_format": "pdf",
+      "size_bytes": 2963525,
+      "page_count": 68,
+      "sha256": "30a90a85cbca42f48c91ffb11ad6402fed4fd9683960c9030aa609aa41dd941c",
+      "citation_apa": "Center on Positive Behavioral Interventions and Supports. (2023). Positive Behavioral Interventions & Supports (PBIS) implementation blueprint (Version 4). U.S. Department of Education, Office of Special Education Programs. https://cdn.prod.website-files.com/5d3725188825e071f1670246/65d7cd8c027b310aa6f686e7_PBIS-Implementation-Blueprint.pdf",
+      "frameworks": [
+        {
+          "framework_id": "BP-PBIS-MTSS",
+          "name_en": "Multi-Tiered System of Supports (MTSS / PBIS Tier 1–3) & Data-Based Decision Making",
+          "name_ar": "نظام الدعم متعدد المستويات (PBIS/MTSS) واتخاذ القرار المبني على البيانات",
+          "key_principles": [
+            "Tier 1 universal prevention (low risk), Tier 2 targeted Check-In/Check-Out (medium risk), Tier 3 intensive wraparound (high risk)",
+            "Continuous data-based monitoring of attendance, behavioral discipline, and academic progress",
+            "Replacing exclusionary punishment with proactive behavioral skills teaching and positive feedback"
+          ],
+          "risk_triggers": [
+            "absences",
+            "goout",
+            "freetime",
+            "high_risk",
+            "medium_risk",
+            "low_risk"
+          ]
+        }
+      ]
+    },
+    {
+      "source_id": "BP-04",
+      "domain": "behavioral_psychology",
+      "language": "en",
+      "title": "Principles of Social Psychology",
+      "title_ar": "مبادئ علم النفس الاجتماعي والسلوك الجماعي",
+      "authors": [
+        "Charles Stangor"
+      ],
+      "year": 2011,
+      "publisher": "Saylor Foundation / Flat World Knowledge",
+      "license": "CC BY-NC-SA 3.0",
+      "source_url": "https://resources.saylor.org/wwwresources/archived/site/textbooks/Principles%20of%20Social%20Psychology.pdf",
+      "local_file": "02_الدراسات_السابقة/المصادر_النفسية_والاجتماعية/BP-04_Saylor_Principles_of_Social_Psychology.pdf",
+      "file_format": "pdf",
+      "size_bytes": 6808096,
+      "page_count": 719,
+      "sha256": "25289b8f9b8944e267a2e62b8c1d43ffc33cccf2d96bec3a2383cb35c071cb9b",
+      "citation_apa": "Stangor, C. (2011). Principles of social psychology. Saylor Foundation. https://resources.saylor.org/wwwresources/archived/site/textbooks/Principles%20of%20Social%20Psychology.pdf",
+      "frameworks": [
+        {
+          "framework_id": "BP-SOC-ATTR",
+          "name_en": "Peer Norms, Prosocial Belonging & Adaptive Attribution",
+          "name_ar": "معايير الأقران والانتماء الإيجابي وإعادة العزو السلوكي",
+          "key_principles": [
+            "Channeling unstructured peer socializing (goout/freetime) into structured school activities and prosocial peer groups",
+            "Shifting student self-attribution from fixed inability to controllable effort and strategy",
+            "Addressing peer-influenced risk behaviors (Dalc/Walc) through normative social support"
+          ],
+          "risk_triggers": [
+            "goout",
+            "romantic",
+            "activities",
+            "freetime",
+            "Dalc",
+            "Walc"
+          ]
+        }
+      ]
+    },
+    {
+      "source_id": "BP-05",
+      "domain": "behavioral_psychology",
+      "language": "ar",
+      "title": "المدرس ونظم العمل في مجال الإرشاد النفسي المدرسي",
+      "title_ar": "المدرس ونظم العمل في مجال الإرشاد النفسي المدرسي",
+      "authors": [
+        "أ. الصديق الصادقي العماري (Seddik Sadiki Amari)"
+      ],
+      "year": 2014,
+      "publisher": "مجلة كراسات تربوية (العدد 01) / Zenodo (Record 16994530)",
+      "license": "CC BY 4.0",
+      "source_url": "https://zenodo.org/api/records/16994530/files/%D8%A7%D9%84%D9%85%D8%AF%D8%B1%D8%B3%20%D9%88%D9%86%D8%B8%D9%85%20%D8%A7%D9%84%D8%B9%D9%85%D9%84%20%D9%81%D9%8A%20%D9%85%D8%AC%D8%A7%D9%84%20%D8%A7%D9%84%D8%A5%D8%B1%D8%B4%D8%A7%D8%AF%20%D8%A7%D9%84%D9%86%D9%81%D8%B3%D9%8A%20%D8%A7%D9%84%D9%85%D8%AF%D8%B1%D8%B3%D9%8A.pdf/content",
+      "local_file": "02_الدراسات_السابقة/المصادر_النفسية_والاجتماعية/BP-05_Zenodo_School_Counseling_Systems_AR.pdf",
+      "file_format": "pdf",
+      "size_bytes": 814117,
+      "page_count": 28,
+      "sha256": "8b7587ae1a97a28ff3b9c01f5c883da2a2f4b2a5c71c49dd73b4d7e26f833cf1",
+      "citation_apa": "العماري، الصديق الصادقي. (2014). المدرس ونظم العمل في مجال الإرشاد النفسي المدرسي. مجلة كراسات تربوية، العدد 01 (متاح عبر Zenodo 16994530). https://zenodo.org/records/16994530",
+      "frameworks": [
+        {
+          "framework_id": "BP-AR-COUNSEL",
+          "name_en": "School Psychological Counseling Systems & Academic Adjustment",
+          "name_ar": "نظم الإرشاد النفسي المدرسي وبرامج المواكبة التربوية للتوافق الدراسي",
+          "key_principles": [
+            "تكامل دور المدرس والمرشد النفسي في الاكتشاف المبكر لصعوبات التوافق الدراسي والهدر المدرسي",
+            "الانتقال من الرصد الفردي العفوي إلى نظم مواكبة تربوية منظمة تعزز التوجيه الذاتي والطموح الأكاديمي",
+            "ملاءمة خطة الدعم المدرسي (schoolsup) مع الخصائص النفسية والاجتماعية للمتعلم"
+          ],
+          "risk_triggers": [
+            "schoolsup",
+            "G1",
+            "G2",
+            "failures",
+            "higher",
+            "studytime"
+          ]
+        }
+      ]
+    }
+  ]
+}

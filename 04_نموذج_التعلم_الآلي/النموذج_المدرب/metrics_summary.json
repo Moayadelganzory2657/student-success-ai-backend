@@ -1,0 +1,601 @@
+{
+  "data_summary": {
+    "source": "UCI Student Performance Dataset (Cortez & Silva, 2008)",
+    "doi": "https://doi.org/10.24432/C5TG7T",
+    "math_rows": 395,
+    "portuguese_rows": 649,
+    "total_rows": 1044,
+    "total_columns": 36,
+    "missing_values": 0,
+    "duplicates_removed": 0,
+    "cross_course_matched_pairs": 382,
+    "unique_demographic_groups": 662,
+    "at_risk_count": 230,
+    "passing_count": 814,
+    "at_risk_rate": 0.2203,
+    "pass_threshold": "G3 < 10 (out of 20)"
+  },
+  "early_prediction": {
+    "scenario": "Early Prediction (using G1 + background/behavioral features; NO G2/G3)",
+    "selection_criterion": "0.55 * cv_recall_mean + 0.45 * cv_f1_mean (5-fold Stratified CV on training set only; zero test-set leakage)",
+    "features_used": [
+      "school",
+      "sex",
+      "age",
+      "address",
+      "famsize",
+      "Pstatus",
+      "Medu",
+      "Fedu",
+      "Mjob",
+      "Fjob",
+      "reason",
+      "guardian",
+      "traveltime",
+      "studytime",
+      "failures",
+      "schoolsup",
+      "famsup",
+      "paid",
+      "activities",
+      "nursery",
+      "higher",
+      "internet",
+      "romantic",
+      "famrel",
+      "freetime",
+      "goout",
+      "Dalc",
+      "Walc",
+      "health",
+      "absences",
+      "G1",
+      "subject"
+    ],
+    "numeric_cols": [
+      "age",
+      "Medu",
+      "Fedu",
+      "traveltime",
+      "studytime",
+      "failures",
+      "famrel",
+      "freetime",
+      "goout",
+      "Dalc",
+      "Walc",
+      "health",
+      "absences",
+      "G1"
+    ],
+    "categorical_cols": [
+      "school",
+      "sex",
+      "address",
+      "famsize",
+      "Pstatus",
+      "Mjob",
+      "Fjob",
+      "reason",
+      "guardian",
+      "schoolsup",
+      "famsup",
+      "paid",
+      "activities",
+      "nursery",
+      "higher",
+      "internet",
+      "romantic",
+      "subject"
+    ],
+    "train_size": 835,
+    "test_size": 209,
+    "best_model": "Logistic Regression",
+    "metrics": {
+      "Logistic Regression": {
+        "cv_accuracy_mean": 0.8539,
+        "cv_precision_mean": 0.6245,
+        "cv_recall_mean": 0.8641,
+        "cv_f1_mean": 0.7242,
+        "cv_roc_auc_mean": 0.9329,
+        "cv_selection_score": 0.8012,
+        "test_accuracy": 0.8469,
+        "test_precision": 0.6061,
+        "test_recall": 0.8696,
+        "test_f1": 0.7143,
+        "test_roc_auc": 0.9324,
+        "confusion_matrix": [
+          [
+            137,
+            26
+          ],
+          [
+            6,
+            40
+          ]
+        ]
+      },
+      "Decision Tree": {
+        "cv_accuracy_mean": 0.8287,
+        "cv_precision_mean": 0.5808,
+        "cv_recall_mean": 0.8312,
+        "cv_f1_mean": 0.6824,
+        "cv_roc_auc_mean": 0.8799,
+        "cv_selection_score": 0.7643,
+        "test_accuracy": 0.8517,
+        "test_precision": 0.6056,
+        "test_recall": 0.9348,
+        "test_f1": 0.735,
+        "test_roc_auc": 0.9174,
+        "confusion_matrix": [
+          [
+            135,
+            28
+          ],
+          [
+            3,
+            43
+          ]
+        ]
+      },
+      "Random Forest": {
+        "cv_accuracy_mean": 0.8659,
+        "cv_precision_mean": 0.6604,
+        "cv_recall_mean": 0.8201,
+        "cv_f1_mean": 0.7296,
+        "cv_roc_auc_mean": 0.9269,
+        "cv_selection_score": 0.7794,
+        "test_accuracy": 0.8373,
+        "test_precision": 0.5938,
+        "test_recall": 0.8261,
+        "test_f1": 0.6909,
+        "test_roc_auc": 0.9176,
+        "confusion_matrix": [
+          [
+            137,
+            26
+          ],
+          [
+            8,
+            38
+          ]
+        ]
+      },
+      "Gradient Boosting": {
+        "cv_accuracy_mean": 0.8635,
+        "cv_precision_mean": 0.654,
+        "cv_recall_mean": 0.8152,
+        "cv_f1_mean": 0.7253,
+        "cv_roc_auc_mean": 0.9302,
+        "cv_selection_score": 0.7747,
+        "test_accuracy": 0.8565,
+        "test_precision": 0.625,
+        "test_recall": 0.8696,
+        "test_f1": 0.7273,
+        "test_roc_auc": 0.927,
+        "confusion_matrix": [
+          [
+            139,
+            24
+          ],
+          [
+            6,
+            40
+          ]
+        ]
+      }
+    },
+    "explainability": {
+      "method": "permutation_importance + model_native_local_attribution",
+      "scoring_metric": "roc_auc",
+      "n_repeats": 20,
+      "global_top_features": [
+        {
+          "feature": "G1",
+          "importance_mean": 0.3602,
+          "importance_std": 0.0354,
+          "direction_note": "Lower G1 increases risk (r=-0.61)"
+        },
+        {
+          "feature": "subject",
+          "importance_mean": 0.0146,
+          "importance_std": 0.0048,
+          "direction_note": "Category 'Math' shows higher at-risk rate (32.0%) vs 'Portuguese' (16.2%)"
+        },
+        {
+          "feature": "absences",
+          "importance_mean": 0.0057,
+          "importance_std": 0.0025,
+          "direction_note": "Higher absences increases risk (r=+0.13)"
+        },
+        {
+          "feature": "Fjob",
+          "importance_mean": 0.0025,
+          "importance_std": 0.002,
+          "direction_note": "Category 'services' shows higher at-risk rate (25.2%) vs 'teacher' (14.3%)"
+        },
+        {
+          "feature": "goout",
+          "importance_mean": 0.0019,
+          "importance_std": 0.0015,
+          "direction_note": "Higher goout increases risk (r=+0.11)"
+        },
+        {
+          "feature": "guardian",
+          "importance_mean": 0.0013,
+          "importance_std": 0.0013,
+          "direction_note": "Category 'other' shows higher at-risk rate (34.5%) vs 'father' (19.3%)"
+        },
+        {
+          "feature": "romantic",
+          "importance_mean": 0.0011,
+          "importance_std": 0.0025,
+          "direction_note": "Category 'yes' shows higher at-risk rate (26.5%) vs 'no' (19.7%)"
+        },
+        {
+          "feature": "health",
+          "importance_mean": 0.0009,
+          "importance_std": 0.0008,
+          "direction_note": "Non-linear / weak linear correlation with risk (r=0.00)"
+        },
+        {
+          "feature": "studytime",
+          "importance_mean": 0.0008,
+          "importance_std": 0.0005,
+          "direction_note": "Lower studytime increases risk (r=-0.11)"
+        },
+        {
+          "feature": "sex",
+          "importance_mean": 0.0006,
+          "importance_std": 0.0013,
+          "direction_note": "Category 'M' shows higher at-risk rate (22.8%) vs 'F' (21.4%)"
+        },
+        {
+          "feature": "Walc",
+          "importance_mean": 0.0005,
+          "importance_std": 0.001,
+          "direction_note": "Higher Walc increases risk (r=+0.08)"
+        },
+        {
+          "feature": "Dalc",
+          "importance_mean": 0.0,
+          "importance_std": 0.0001,
+          "direction_note": "Higher Dalc increases risk (r=+0.09)"
+        }
+      ],
+      "local_attribution_supported": true
+    }
+  },
+  "late_prediction": {
+    "scenario": "Late Prediction (using G1 + G2 + background/behavioral features; NO G3)",
+    "selection_criterion": "0.55 * cv_recall_mean + 0.45 * cv_f1_mean (5-fold Stratified CV on training set only; zero test-set leakage)",
+    "features_used": [
+      "school",
+      "sex",
+      "age",
+      "address",
+      "famsize",
+      "Pstatus",
+      "Medu",
+      "Fedu",
+      "Mjob",
+      "Fjob",
+      "reason",
+      "guardian",
+      "traveltime",
+      "studytime",
+      "failures",
+      "schoolsup",
+      "famsup",
+      "paid",
+      "activities",
+      "nursery",
+      "higher",
+      "internet",
+      "romantic",
+      "famrel",
+      "freetime",
+      "goout",
+      "Dalc",
+      "Walc",
+      "health",
+      "absences",
+      "G1",
+      "G2",
+      "subject"
+    ],
+    "numeric_cols": [
+      "age",
+      "Medu",
+      "Fedu",
+      "traveltime",
+      "studytime",
+      "failures",
+      "famrel",
+      "freetime",
+      "goout",
+      "Dalc",
+      "Walc",
+      "health",
+      "absences",
+      "G1",
+      "G2"
+    ],
+    "categorical_cols": [
+      "school",
+      "sex",
+      "address",
+      "famsize",
+      "Pstatus",
+      "Mjob",
+      "Fjob",
+      "reason",
+      "guardian",
+      "schoolsup",
+      "famsup",
+      "paid",
+      "activities",
+      "nursery",
+      "higher",
+      "internet",
+      "romantic",
+      "subject"
+    ],
+    "train_size": 835,
+    "test_size": 209,
+    "best_model": "Random Forest",
+    "metrics": {
+      "Logistic Regression": {
+        "cv_accuracy_mean": 0.9006,
+        "cv_precision_mean": 0.7234,
+        "cv_recall_mean": 0.8968,
+        "cv_f1_mean": 0.7999,
+        "cv_roc_auc_mean": 0.9638,
+        "cv_selection_score": 0.8532,
+        "test_accuracy": 0.8804,
+        "test_precision": 0.6721,
+        "test_recall": 0.8913,
+        "test_f1": 0.7664,
+        "test_roc_auc": 0.9687,
+        "confusion_matrix": [
+          [
+            143,
+            20
+          ],
+          [
+            5,
+            41
+          ]
+        ]
+      },
+      "Decision Tree": {
+        "cv_accuracy_mean": 0.8886,
+        "cv_precision_mean": 0.711,
+        "cv_recall_mean": 0.8428,
+        "cv_f1_mean": 0.7706,
+        "cv_roc_auc_mean": 0.9023,
+        "cv_selection_score": 0.8103,
+        "test_accuracy": 0.8756,
+        "test_precision": 0.6852,
+        "test_recall": 0.8043,
+        "test_f1": 0.74,
+        "test_roc_auc": 0.89,
+        "confusion_matrix": [
+          [
+            146,
+            17
+          ],
+          [
+            9,
+            37
+          ]
+        ]
+      },
+      "Random Forest": {
+        "cv_accuracy_mean": 0.9126,
+        "cv_precision_mean": 0.7549,
+        "cv_recall_mean": 0.897,
+        "cv_f1_mean": 0.8197,
+        "cv_roc_auc_mean": 0.9684,
+        "cv_selection_score": 0.8622,
+        "test_accuracy": 0.9091,
+        "test_precision": 0.7547,
+        "test_recall": 0.8696,
+        "test_f1": 0.8081,
+        "test_roc_auc": 0.9621,
+        "confusion_matrix": [
+          [
+            150,
+            13
+          ],
+          [
+            6,
+            40
+          ]
+        ]
+      },
+      "Gradient Boosting": {
+        "cv_accuracy_mean": 0.9114,
+        "cv_precision_mean": 0.7603,
+        "cv_recall_mean": 0.8751,
+        "cv_f1_mean": 0.8134,
+        "cv_roc_auc_mean": 0.9594,
+        "cv_selection_score": 0.8473,
+        "test_accuracy": 0.8947,
+        "test_precision": 0.7222,
+        "test_recall": 0.8478,
+        "test_f1": 0.78,
+        "test_roc_auc": 0.9651,
+        "confusion_matrix": [
+          [
+            148,
+            15
+          ],
+          [
+            7,
+            39
+          ]
+        ]
+      }
+    },
+    "explainability": {
+      "method": "permutation_importance + model_native_local_attribution",
+      "scoring_metric": "roc_auc",
+      "n_repeats": 20,
+      "global_top_features": [
+        {
+          "feature": "G2",
+          "importance_mean": 0.1651,
+          "importance_std": 0.0273,
+          "direction_note": "Lower G2 increases risk (r=-0.66)"
+        },
+        {
+          "feature": "G1",
+          "importance_mean": 0.0257,
+          "importance_std": 0.0128,
+          "direction_note": "Lower G1 increases risk (r=-0.61)"
+        },
+        {
+          "feature": "subject",
+          "importance_mean": 0.0061,
+          "importance_std": 0.0023,
+          "direction_note": "Category 'Math' shows higher at-risk rate (32.0%) vs 'Portuguese' (16.2%)"
+        },
+        {
+          "feature": "nursery",
+          "importance_mean": 0.0012,
+          "importance_std": 0.0014,
+          "direction_note": "Category 'yes' shows higher at-risk rate (22.3%) vs 'no' (21.1%)"
+        },
+        {
+          "feature": "schoolsup",
+          "importance_mean": 0.0006,
+          "importance_std": 0.001,
+          "direction_note": "Category 'yes' shows higher at-risk rate (28.3%) vs 'no' (21.3%)"
+        },
+        {
+          "feature": "guardian",
+          "importance_mean": 0.0005,
+          "importance_std": 0.0012,
+          "direction_note": "Category 'other' shows higher at-risk rate (34.5%) vs 'father' (19.3%)"
+        },
+        {
+          "feature": "goout",
+          "importance_mean": 0.0005,
+          "importance_std": 0.0011,
+          "direction_note": "Higher goout increases risk (r=+0.11)"
+        },
+        {
+          "feature": "famsize",
+          "importance_mean": 0.0001,
+          "importance_std": 0.0011,
+          "direction_note": "Category 'GT3' shows higher at-risk rate (23.3%) vs 'LE3' (18.7%)"
+        },
+        {
+          "feature": "paid",
+          "importance_mean": -0.0,
+          "importance_std": 0.0007,
+          "direction_note": "Category 'yes' shows higher at-risk rate (26.8%) vs 'no' (20.7%)"
+        },
+        {
+          "feature": "Walc",
+          "importance_mean": -0.0001,
+          "importance_std": 0.001,
+          "direction_note": "Higher Walc increases risk (r=+0.08)"
+        },
+        {
+          "feature": "school",
+          "importance_mean": -0.0001,
+          "importance_std": 0.0016,
+          "direction_note": "Category 'MS' shows higher at-risk rate (32.4%) vs 'GP' (18.3%)"
+        },
+        {
+          "feature": "Fjob",
+          "importance_mean": -0.0005,
+          "importance_std": 0.0011,
+          "direction_note": "Category 'services' shows higher at-risk rate (25.2%) vs 'teacher' (14.3%)"
+        }
+      ],
+      "local_attribution_supported": true
+    }
+  },
+  "student_overlap_sensitivity": {
+    "note": "UCI Student Performance combines Math (395) and Portuguese (649) enrollments into 1,044 rows containing 382 cross-course demographic matches (662 unique demographic groups via student-merge.R). GroupShuffleSplit and GroupKFold-5 isolate student groups across train/test splits to verify generalization.",
+    "early_prediction": {
+      "model_evaluated": "Logistic Regression",
+      "grouping_key": [
+        "school",
+        "sex",
+        "age",
+        "address",
+        "famsize",
+        "Pstatus",
+        "Medu",
+        "Fedu",
+        "Mjob",
+        "Fjob",
+        "reason",
+        "nursery",
+        "internet"
+      ],
+      "unique_groups": 662,
+      "group_shuffle_split": {
+        "train_size": 834,
+        "test_size": 210,
+        "accuracy": 0.8619,
+        "precision": 0.6197,
+        "recall": 0.9565,
+        "f1": 0.7521,
+        "roc_auc": 0.952
+      },
+      "group_kfold_5": {
+        "accuracy_mean": 0.8439,
+        "precision_mean": 0.6048,
+        "recall_mean": 0.8254,
+        "f1_mean": 0.6975,
+        "roc_auc_mean": 0.9278
+      }
+    },
+    "late_prediction": {
+      "model_evaluated": "Random Forest",
+      "grouping_key": [
+        "school",
+        "sex",
+        "age",
+        "address",
+        "famsize",
+        "Pstatus",
+        "Medu",
+        "Fedu",
+        "Mjob",
+        "Fjob",
+        "reason",
+        "nursery",
+        "internet"
+      ],
+      "unique_groups": 662,
+      "group_shuffle_split": {
+        "train_size": 834,
+        "test_size": 210,
+        "accuracy": 0.9095,
+        "precision": 0.7455,
+        "recall": 0.8913,
+        "f1": 0.8119,
+        "roc_auc": 0.9629
+      },
+      "group_kfold_5": {
+        "accuracy_mean": 0.9157,
+        "precision_mean": 0.7713,
+        "recall_mean": 0.8808,
+        "f1_mean": 0.8202,
+        "roc_auc_mean": 0.9685
+      }
+    }
+  },
+  "risk_thresholds": {
+    "Low": "probability < 0.35",
+    "Medium": "0.35 <= probability < 0.65",
+    "High": "probability >= 0.65",
+    "rationale": "Asymmetric cost of educational error: missing an at-risk student (False Negative) carries greater academic harm than triggering a supportive human check-in (False Positive), while >=0.65 keeps High-Risk counselor caseloads actionable."
+  }
+}

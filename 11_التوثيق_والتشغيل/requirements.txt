@@ -1,0 +1,24 @@
+streamlit==1.62.0
+scikit-learn==1.10.0
+pandas==3.0.5
+numpy==2.5.5
+plotly==7.3.0
+joblib==1.6.0
+matplotlib==3.11.1
+scipy==1.18.1
+openpyxl==3.1.5
+python-docx==1.2.0
+python-pptx==1.0.2
+Pillow==12.3.0
+itsdangerous==2.2.0
+fastapi==0.141.1
+uvicorn==0.52.4
+pydantic==2.13.5
+pydantic-settings==2.15.0
+httpx==0.28.1
+python-multipart==0.0.32
+pymupdf==1.28.2
+pytest==9.1.1
+# Optional extras for live Google Sheets Service Account sync (lazy-imported with SheetTransport & local CSV/Excel fallback):
+# gspread>=6.1.0
+# google-auth>=2.35.0
