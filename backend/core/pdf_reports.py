@@ -85,19 +85,25 @@ def _call_gemini(prompt: str) -> str | None:
     api_key = settings.GEMINI_API_KEY.strip()
     if not api_key:
         return None
-    model = settings.GEMINI_MODEL.strip() or "gemini-2.5-flash"
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    configured = settings.GEMINI_MODEL.strip() or "gemini-2.5-flash"
+    models = [configured, "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+    response = None
     try:
         with httpx.Client(timeout=90.0) as client:
-            response = client.post(
-                url,
-                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                json={
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"temperature": 0.4, "maxOutputTokens": 2048},
-                },
-            )
-        if response.status_code >= 400:
+            for model in dict.fromkeys(models):
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                response = client.post(
+                    url,
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                    json={
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "generationConfig": {"temperature": 0.4, "maxOutputTokens": 4096},
+                    },
+                )
+                if response.status_code < 400:
+                    break
+                print(f"Gemini model {model} failed: HTTP {response.status_code} {response.text[:300]}")
+        if response is None or response.status_code >= 400:
             return None
         data = response.json()
         parts = data["candidates"][0]["content"]["parts"]

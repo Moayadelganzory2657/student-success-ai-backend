@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Literal
 
 import numpy as np
@@ -698,10 +699,17 @@ def _build_student_pdf(
         sections = transport.get_report_sections(student_id)
     except GoogleSheetsError as exc:
         raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
-    if not any(str(s.get("month")) == month for s in sections):
-        sections.append({**section, "text": text})
+    def _month_key(value: object) -> str:
+        m = re.search(r"(\d{4})-(\d{2})", str(value or ""))
+        return f"{m.group(1)}-{m.group(2)}" if m else str(value or "")
+
+    deduped: dict[str, dict[str, Any]] = {}
     for s in sections:
+        s["month"] = _month_key(s.get("month"))
         s.setdefault("text", s.get("report_text", ""))
+        deduped[s["month"]] = s
+    deduped[month] = {**section, "text": text}
+    sections = [deduped[k] for k in sorted(deduped)]
     pdf_bytes = render_student_pdf(student_id, sections)
     try:
         saved = transport.save_student_pdf(
