@@ -29,6 +29,7 @@ from backend.api.schemas import (
     StudentPdfBatchRequest,
     StudentPdfBatchResponse,
     ClassSummaryRequest,
+    DataQualityRequest,
     FollowupEventsRequest,
     SendMonthlyEmailsRequest,
     StudentPdfReportRequest,
@@ -52,8 +53,11 @@ from backend.core.google_sheets import (
 )
 from backend.core.pdf_reports import (
     ai_status,
+    data_quality_report,
+    early_decline_items,
     generate_class_summary,
     generate_report_text,
+    generate_structured_class_summary,
     render_student_pdf,
     report_number,
 )
@@ -731,6 +735,11 @@ def _build_student_pdf(
         "risk_level": prediction["risk_level"],
         "risk_percent": prediction["risk_percent"],
         "report_text": text,
+        "report_id": report_number(student_id, month),
+        "ai_used": ai_used,
+        "ai_model_version": ai_status().get("last_success_model") or (
+            ai_status().get("configured_model") if ai_used else "fallback-template"
+        ),
         "meta": {
             "subject": clean.get("subject"),
             "G1": clean.get("G1"),
@@ -897,6 +906,57 @@ def class_summary(req: ClassSummaryRequest) -> dict[str, Any]:
     }
     text, ai_used = generate_class_summary(stats, month)
     return {"month": month, "stats": stats, "summary_ar": text, "ai_used": ai_used}
+
+
+@router.post("/reports/class-summary/structured", tags=["Reports & AI"])
+def class_summary_structured(req: ClassSummaryRequest) -> dict[str, Any]:
+    """Structured Gemini JSON summary (proposal keys) + early-decline list."""
+    base = class_summary(req)
+    stats = dict(base["stats"])
+    # Early decline needs scored rows with G2; recompute honestly from sheet.
+    decline: list[dict[str, Any]] = []
+    try:
+        transport = _require_transport()
+        records = transport.read_records("", "Students")
+        if req.class_name:
+            records = [r for r in records
+                       if str(r.get("الفصل") or "").strip() == req.class_name.strip()]
+        clean_records = [
+            {k: v for k, v in r.items()
+             if k not in ("sync_status", "updated_at", "تقرير_PDF", "pdf_report_url",
+                          "الاسم", "الفصل", "صورة_الطالب")}
+            for r in records[:500]
+        ]
+        norm_df = normalize_batch_payload(clean_records, horizon="late")
+        model, active_info, _ = get_model_and_info("late")
+        scored = score_dataframe(norm_df, model, active_info["features_used"])
+        decline = early_decline_items(scored.to_dict("records"))
+        stats["has_G2"] = bool(decline) or bool(
+            pd.to_numeric(scored.get("G2"), errors="coerce").notna().any()
+        ) if "G2" in scored else False
+        stats["early_decline_count"] = len(decline)
+    except Exception:
+        stats["has_G2"] = False
+        stats["early_decline_count"] = 0
+    structured, ai_used = generate_structured_class_summary(stats, base["month"])
+    return {
+        **base,
+        "stats": stats,
+        "ai_used": ai_used,
+        "structured": structured,
+        "early_decline": decline,
+    }
+
+
+@router.post("/reports/data-quality", tags=["Reports & AI"])
+def reports_data_quality(req: DataQualityRequest) -> dict[str, Any]:
+    """Data-quality monitor over sheet cohort (missing/duplicates/conflicts)."""
+    transport = _require_transport()
+    try:
+        records = transport.read_records("", "Students")
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+    return data_quality_report(records[:1000])
 
 
 @router.post("/reports/followup-events", tags=["Contacts & Email"])

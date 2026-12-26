@@ -310,3 +310,7 @@ class ClassSummaryRequest(BaseModel):
 class FollowupEventsRequest(BaseModel):
     horizon: HorizonType = "early"
     limit: int = Field(default=25, ge=1, le=50)
+
+
+class DataQualityRequest(BaseModel):
+    horizon: HorizonType = "early"
