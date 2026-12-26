@@ -124,7 +124,7 @@ class Settings(BaseSettings):
     # Google Gemini (AI-written monthly student PDF reports).
     # Set GEMINI_API_KEY in the host environment; empty = template fallback.
     GEMINI_API_KEY: str = ""
-    GEMINI_MODEL: str = "gemini-2.5-flash"
+    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
 
     APPS_SCRIPT_WEBHOOK_URL: str = ""
     APPS_SCRIPT_SYNC_TOKEN: str = ""

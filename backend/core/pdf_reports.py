@@ -86,8 +86,8 @@ def _call_gemini(prompt: str) -> str | None:
     api_key = settings.GEMINI_API_KEY.strip()
     if not api_key:
         return None
-    configured = settings.GEMINI_MODEL.strip() or "gemini-2.5-flash"
-    models = [configured, "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+    configured = settings.GEMINI_MODEL.strip() or "gemini-3.5-flash-lite"
+    models = [configured, "gemini-3.6-flash", "gemini-flash-latest"]
     response = None
     try:
         with httpx.Client(timeout=90.0) as client:
@@ -182,8 +182,8 @@ def ai_status() -> dict[str, Any]:
     settings = get_settings()
     return {
         "gemini_key_configured": bool(settings.GEMINI_API_KEY.strip()),
-        "configured_model": settings.GEMINI_MODEL.strip() or "gemini-2.5-flash",
-        "fallback_models": ["gemini-2.5-flash-lite", "gemini-2.0-flash"],
+        "configured_model": settings.GEMINI_MODEL.strip() or "gemini-3.5-flash-lite",
+        "fallback_models": ["gemini-3.6-flash", "gemini-flash-latest"],
         **_AI_STATUS,
     }
 
