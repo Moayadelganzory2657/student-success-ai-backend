@@ -107,6 +107,11 @@ class Settings(BaseSettings):
 
     # Apps Script Web App webhook (preferred Sheets sync transport).
     # Set both in the host environment (e.g. Render); never hardcode values.
+    # Google Gemini (AI-written monthly student PDF reports).
+    # Set GEMINI_API_KEY in the host environment; empty = template fallback.
+    GEMINI_API_KEY: str = ""
+    GEMINI_MODEL: str = "gemini-2.5-flash"
+
     APPS_SCRIPT_WEBHOOK_URL: str = ""
     APPS_SCRIPT_SYNC_TOKEN: str = ""
 

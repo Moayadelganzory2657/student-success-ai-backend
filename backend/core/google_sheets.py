@@ -264,6 +264,19 @@ class AppsScriptTransport:
             synced += int(data.get("inserted", 0)) + int(data.get("updated", 0))
         return synced
 
+    # -- Monthly student PDF reports -------------------------------------
+    def save_report_section(self, section: dict[str, Any]) -> dict[str, Any]:
+        return self._post("save_report_section", section=section)
+
+    def get_report_sections(self, student_id: str) -> list[dict[str, Any]]:
+        data = self._post("get_report_sections", student_id=student_id)
+        return data.get("sections") or []
+
+    def save_student_pdf(self, student_id: str, pdf_base64: str) -> dict[str, Any]:
+        return self._post(
+            "save_student_pdf", student_id=student_id, pdf_base64=pdf_base64
+        )
+
 
 def _plan_payloads(plans_by_id: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     """Flatten improvement plans into the Code.gs upsertPlans_ row shape."""

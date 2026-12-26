@@ -25,16 +25,22 @@ from backend.api.schemas import (
     SheetsImportResponse,
     SheetsStatusResponse,
     SinglePredictionResponse,
+    StudentPdfBatchRequest,
+    StudentPdfBatchResponse,
+    StudentPdfReportRequest,
+    StudentPdfReportResponse,
     SinglePredictRequest,
 )
 from backend.core.ai_reporter import AIReporterError, ReportGenerationRequest, generate_report
 from backend.core.config import POC_DISCLAIMER_AR, POC_DISCLAIMER_EN, get_settings
 from backend.core.google_sheets import (
+    AppsScriptTransport,
     GoogleSheetsCredentialError,
     GoogleSheetsError,
     GoogleSheetsService,
     GoogleSheetsUnavailableError,
 )
+from backend.core.pdf_reports import generate_report_text, render_student_pdf
 from backend.core.interventions import (
     generate_student_improvement_plan,
     get_grounded_recommendations,
@@ -592,6 +598,177 @@ def reports_generate(req: ReportRequestSchema) -> dict[str, Any]:
             error_code="AI_PROVIDER_ERROR",
             message_ar=exc.message_ar,
         ) from exc
+
+
+def _current_month() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).strftime("%Y-%m")
+
+
+def _validate_month(month: str | None) -> str:
+    import re
+
+    value = (month or _current_month()).strip()
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", value):
+        raise APIError(
+            status_code=422,
+            detail=f"Invalid month '{value}', expected YYYY-MM.",
+            error_code="INVALID_MONTH",
+            message_ar="صيغة الشهر غير صالحة؛ المطلوب YYYY-MM.",
+        )
+    return value
+
+
+def _require_transport() -> AppsScriptTransport:
+    transport = AppsScriptTransport.from_settings()
+    if transport is None:
+        raise APIError(
+            status_code=503,
+            detail="Apps Script webhook is not configured on the server.",
+            error_code="SHEETS_WEBHOOK_NOT_CONFIGURED",
+            message_ar="رابط مزامنة Google Sheets غير مضبوط على الخادم.",
+        )
+    return transport
+
+
+def _build_student_pdf(
+    transport: AppsScriptTransport,
+    student: dict[str, Any],
+    month: str,
+    horizon: HorizonType,
+) -> dict[str, Any]:
+    """Score one sheet student, write the AI monthly section, re-render the
+    cumulative PDF (cover + one page per month) and store it back in Drive
+    via the webhook, keeping the same file/link."""
+    import base64
+    from datetime import datetime, timezone
+
+    student_id = str(student.get("student_id", "")).strip()
+    clean = {
+        k: v
+        for k, v in student.items()
+        if k not in ("sync_status", "updated_at", "تقرير_PDF", "pdf_report_url")
+    }
+    try:
+        norm_df = normalize_student_payload(clean, horizon=horizon)
+    except ValueError as exc:
+        raise APIError(
+            status_code=422,
+            detail=f"Invalid student record {student_id}: {exc}",
+            error_code="INVALID_STUDENT_PAYLOAD",
+            message_ar=f"بيانات الطالب {student_id} في الشيت غير صالحة: {exc}",
+        ) from exc
+
+    model, active_info, _ = get_model_and_info(horizon)
+    feature_cols: list[str] = active_info["features_used"]
+    cat_cols: list[str] = active_info["categorical_cols"]
+    scored_df = score_dataframe(norm_df, model, feature_cols)
+    attrib = compute_local_attributions(scored_df, model, feature_cols, cat_cols)
+    row = scored_df.iloc[0]
+    drivers = get_top_drivers_list(
+        row, attrib["contrib_matrix"][0], attrib["orig_features"],
+        unit_label=attrib["unit_label"], method_label=attrib["method_label"], top_k=5,
+    )
+    plan = generate_student_improvement_plan(row, horizon=horizon, top_drivers=drivers)
+    prediction = {
+        "risk_level": str(row["risk_level"]),
+        "risk_percent": float(row["risk_percent"]),
+        "top_risk_drivers": format_top_drivers(
+            row, attrib["contrib_matrix"][0], attrib["orig_features"], top_k=3
+        ),
+    }
+    text, ai_used = generate_report_text(clean, prediction, plan, month)
+    section = {
+        "student_id": student_id,
+        "month": month,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "risk_level": prediction["risk_level"],
+        "risk_percent": prediction["risk_percent"],
+        "report_text": text,
+        "meta": {
+            "subject": clean.get("subject"),
+            "G1": clean.get("G1"),
+            "absences": clean.get("absences"),
+            "failures": clean.get("failures"),
+        },
+    }
+    try:
+        transport.save_report_section(section)
+        sections = transport.get_report_sections(student_id)
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+    if not any(str(s.get("month")) == month for s in sections):
+        sections.append({**section, "text": text})
+    for s in sections:
+        s.setdefault("text", s.get("report_text", ""))
+    pdf_bytes = render_student_pdf(student_id, sections)
+    try:
+        saved = transport.save_student_pdf(
+            student_id, base64.b64encode(pdf_bytes).decode("ascii")
+        )
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+    return {
+        "student_id": student_id,
+        "month": month,
+        "pdf_url": str(saved.get("pdf_url", "")),
+        "months_included": sorted(str(s.get("month")) for s in sections),
+        "ai_used": ai_used,
+        "risk_level": prediction["risk_level"],
+        "risk_percent": prediction["risk_percent"],
+    }
+
+
+@router.post(
+    "/reports/student-pdf",
+    response_model=StudentPdfReportResponse,
+    tags=["Reports & AI"],
+)
+def student_pdf_report(req: StudentPdfReportRequest) -> dict[str, Any]:
+    month = _validate_month(req.month)
+    transport = _require_transport()
+    try:
+        records = transport.read_records("", "Students")
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+    student = next(
+        (r for r in records if str(r.get("student_id", "")).strip() == req.student_id.strip()),
+        None,
+    )
+    if student is None:
+        raise APIError(
+            status_code=404,
+            detail=f"Student {req.student_id} not found in Google Sheet.",
+            error_code="STUDENT_NOT_FOUND",
+            message_ar=f"الطالب {req.student_id} غير موجود في جدول Google Sheets.",
+        )
+    return _build_student_pdf(transport, student, month, req.horizon)
+
+
+@router.post(
+    "/reports/student-pdf/batch",
+    response_model=StudentPdfBatchResponse,
+    tags=["Reports & AI"],
+)
+def student_pdf_batch(req: StudentPdfBatchRequest) -> dict[str, Any]:
+    month = _validate_month(req.month)
+    transport = _require_transport()
+    try:
+        records = transport.read_records("", "Students")
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+    reports: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    for student in records[: max(1, min(req.limit, 50))]:
+        sid = str(student.get("student_id", "")).strip()
+        if not sid:
+            continue
+        try:
+            reports.append(_build_student_pdf(transport, student, month, req.horizon))
+        except APIError as exc:
+            errors.append({"student_id": sid, "error": exc.detail})
+    return {"month": month, "generated": len(reports), "reports": reports, "errors": errors}
 
 
 @router.get("/sources", tags=["Evidence & Alignment"])

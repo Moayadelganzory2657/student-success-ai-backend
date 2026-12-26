@@ -248,3 +248,32 @@ class SheetsExportResponse(BaseModel):
     xlsx_fallback_base64: str | None = None
     synced_at: str
     message_ar: str
+
+
+class StudentPdfReportRequest(BaseModel):
+    student_id: str
+    month: str | None = None  # YYYY-MM; defaults to current month
+    horizon: HorizonType = "early"
+
+
+class StudentPdfReportResponse(BaseModel):
+    student_id: str
+    month: str
+    pdf_url: str
+    months_included: list[str]
+    ai_used: bool
+    risk_level: str
+    risk_percent: float
+
+
+class StudentPdfBatchRequest(BaseModel):
+    month: str | None = None
+    horizon: HorizonType = "early"
+    limit: int = 50
+
+
+class StudentPdfBatchResponse(BaseModel):
+    month: str
+    generated: int
+    reports: list[StudentPdfReportResponse]
+    errors: list[dict[str, str]] = Field(default_factory=list)
