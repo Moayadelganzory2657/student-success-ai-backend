@@ -87,10 +87,10 @@ def _call_gemini(prompt: str) -> str | None:
     if not api_key:
         return None
     configured = settings.GEMINI_MODEL.strip() or "gemini-3.5-flash-lite"
-    models = [configured, "gemini-3.6-flash", "gemini-flash-latest"]
+    models = [m for m in [configured, "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-flash-latest"] if not m.startswith("gemini-2.")]
     response = None
     try:
-        with httpx.Client(timeout=90.0) as client:
+        with httpx.Client(timeout=45.0) as client:
             for model in dict.fromkeys(models):
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
                 response = client.post(
