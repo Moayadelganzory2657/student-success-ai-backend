@@ -1,0 +1,3 @@
+# Hosts that auto-detect requirements.txt (e.g. Leapcell) install the same
+# slim API set as the Docker/Render builds.
+-r requirements-api.txt

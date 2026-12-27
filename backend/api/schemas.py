@@ -274,6 +274,7 @@ class StudentPdfBatchRequest(BaseModel):
     month: str | None = Field(default=None, pattern=MONTH_PATTERN)
     horizon: HorizonType = "early"
     limit: int = Field(default=50, ge=1, le=50)
+    offset: int = Field(default=0, ge=0)
 
 
 class StudentPdfBatchResponse(BaseModel):
@@ -314,3 +315,95 @@ class FollowupEventsRequest(BaseModel):
 
 class DataQualityRequest(BaseModel):
     horizon: HorizonType = "early"
+
+
+# --- Magic-code auth / roles -----------------------------------------------
+
+EMAIL_PATTERN = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
+
+
+class AuthRequestCodeRequest(BaseModel):
+    email: str = Field(pattern=EMAIL_PATTERN, max_length=254)
+
+    @field_validator("email")
+    @classmethod
+    def _normalize(cls, value: str) -> str:
+        return value.strip().lower()
+
+
+class AuthRequestCodeResponse(BaseModel):
+    sent: bool = True
+    message_ar: str
+
+
+class AuthVerifyCodeRequest(BaseModel):
+    email: str = Field(pattern=EMAIL_PATTERN, max_length=254)
+    code: str = Field(pattern=r"^\d{6}$")
+
+    @field_validator("email")
+    @classmethod
+    def _normalize(cls, value: str) -> str:
+        return value.strip().lower()
+
+
+class AuthVerifyCodeResponse(BaseModel):
+    token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_in: int
+    email: str
+    role: str
+    student_id: str = ""
+    class_name: str = ""
+    name: str = ""
+
+
+class VerifyReportResponse(BaseModel):
+    valid: bool
+    report_number: str
+    month: str | None = None
+    issued_at: str | None = None
+    status: str | None = None
+
+
+class MonthlyRunRequest(BaseModel):
+    month: str | None = Field(default=None, pattern=MONTH_PATTERN)
+    horizon: HorizonType = "early"
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=50, ge=1, le=50)
+    # None = auto: emails/follow-ups run only on the first chunk
+    # (offset == 0) so paging through chunks never re-sends them.
+    send_emails: bool | None = None
+    create_followups: bool | None = None
+    test_mode: bool = False
+    test_emails: list[str] = Field(default_factory=list, max_length=10)
+
+    @field_validator("test_emails")
+    @classmethod
+    def _valid_emails(cls, value: list[str]) -> list[str]:
+        import re
+
+        for email in value:
+            if not re.fullmatch(EMAIL_PATTERN, email.strip()):
+                raise ValueError(f"invalid email: {email}")
+        return [e.strip().lower() for e in value]
+
+
+class AskRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=1000)
+    horizon: HorizonType = "early"
+    class_name: str | None = Field(default=None, max_length=64)
+
+
+class InterventionCreateRequest(BaseModel):
+    student_id: str = Field(pattern=STUDENT_ID_PATTERN)
+    action: str = Field(min_length=1, max_length=1000)
+    result: str = Field(default="", max_length=1000)
+    notes: str = Field(default="", max_length=1000)
+
+
+class SubjectGradeRequest(BaseModel):
+    student_id: str = Field(pattern=STUDENT_ID_PATTERN)
+    month: str = Field(pattern=MONTH_PATTERN)
+    subject: str = Field(min_length=1, max_length=128)
+    grade_percent: float = Field(ge=0, le=100)
+    teacher_notes: str = Field(default="", max_length=1000)

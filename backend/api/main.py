@@ -8,13 +8,32 @@ from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
-from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import (
+    APIRouter,
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from backend.api.schemas import (
+    AskRequest,
+    AuthRequestCodeRequest,
+    AuthRequestCodeResponse,
+    AuthVerifyCodeRequest,
+    AuthVerifyCodeResponse,
     BatchPredictionResponse,
+    InterventionCreateRequest,
+    MonthlyRunRequest,
+    SubjectGradeRequest,
+    VerifyReportResponse,
     BatchPredictRequest,
     HealthResponse,
     ReportGenerationResponse,
@@ -60,6 +79,20 @@ from backend.core.pdf_reports import (
     generate_structured_class_summary,
     render_student_pdf,
     report_number,
+)
+from backend.core.auth import (
+    TOKEN_TTL_SECONDS,
+    Principal,
+    TokenError,
+    can_access_record,
+    can_access_student,
+    filter_records,
+    is_admin_email,
+    issue_token,
+    normalize_email,
+    record_class_name,
+    resolve_role,
+    verify_token,
 )
 from backend.core.security import SecurityMiddleware
 from backend.core.interventions import (
@@ -132,7 +165,7 @@ app.add_middleware(
     allow_origin_regex=PROD_CORS_ORIGIN_REGEX if _is_prod else settings.CORS_ORIGIN_REGEX,
     allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "X-API-Key"],
+    allow_headers=["Content-Type", "X-API-Key", "Authorization"],
 )
 
 
@@ -311,7 +344,129 @@ def _build_batch_outputs(
     }
 
 
-router = APIRouter(prefix="/api/v1")
+# --------------------------------------------------------------------------
+# Magic-code auth + role scoping.
+#
+# When APP_SECRET is set, every /api/v1/* route requires a valid Bearer
+# token (issued by /auth/verify-code) OR X-API-Key == APP_API_KEY (service
+# fallback), except the public routes below. When APP_SECRET is unset the
+# dependency is a no-op (Principal auth_method="none", unrestricted) so
+# existing behavior is unchanged; the auth endpoints themselves then
+# return 503 auth_not_configured.
+# Scope limits are documented in backend/core/auth.py.
+# --------------------------------------------------------------------------
+
+_PUBLIC_GET_PATHS = {"/api/v1/health", "/api/v1/reports/ai-status"}
+_PUBLIC_POST_PATHS = {"/api/v1/auth/request-code", "/api/v1/auth/verify-code"}
+
+
+def _is_public(request: Request) -> bool:
+    path = request.url.path
+    if request.method == "GET" and (
+        path in _PUBLIC_GET_PATHS or path.startswith("/api/v1/reports/verify/")
+    ):
+        return True
+    return request.method == "POST" and path in _PUBLIC_POST_PATHS
+
+
+def require_auth(request: Request) -> Principal:
+    """Router-level dependency; handlers re-depend on it to get the Principal
+    (FastAPI caches the result per request)."""
+    secret = get_settings().APP_SECRET.strip()
+    if not secret or _is_public(request):
+        principal = Principal()
+        request.state.principal = principal
+        return principal
+
+    authorization = request.headers.get("authorization", "")
+    if authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+        try:
+            principal = Principal.from_claims(verify_token(secret, token))
+            request.state.principal = principal
+            return principal
+        except TokenError:
+            pass  # fall through to the service-key fallback, else 401
+
+    api_key = get_settings().APP_API_KEY.strip()
+    provided = request.headers.get("x-api-key", "")
+    if api_key and provided:
+        import hmac as _hmac
+
+        if _hmac.compare_digest(provided, api_key):
+            principal = Principal.service()
+            request.state.principal = principal
+            return principal
+
+    raise APIError(
+        status_code=401,
+        detail="Missing or invalid Bearer token / X-API-Key.",
+        error_code="UNAUTHORIZED",
+        message_ar="يلزم تسجيل الدخول أو مفتاح API صحيح للوصول إلى هذه الخدمة.",
+    )
+
+
+def _forbidden(message_ar: str = "ليس لديك صلاحية للوصول إلى هذه البيانات.") -> APIError:
+    return APIError(403, "Forbidden for this role/scope.", "FORBIDDEN", message_ar)
+
+
+def _require_roles(principal: Principal, roles: tuple[str, ...]) -> None:
+    if principal.unrestricted or principal.role in roles:
+        return
+    raise _forbidden()
+
+
+def _scope_batch_output(
+    output: dict[str, Any],
+    principal: Principal,
+    class_by_student: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Filter predict/batch|upload results+plans to the caller's scope and
+    recompute KPIs from what remains (cohort counts must not leak)."""
+    if principal.unrestricted:
+        return output
+    class_by_student = class_by_student or {}
+
+    def _visible(item: dict[str, Any]) -> bool:
+        record = {
+            "student_id": item.get("student_id", ""),
+            "class_name": class_by_student.get(str(item.get("student_id", "")), ""),
+        }
+        return can_access_record(principal, record)
+
+    results = [r for r in output.get("results", []) if _visible(r)]
+    plans = [p for p in output.get("priority_plans", []) if _visible(p)]
+    total = len(results)
+    counts = {
+        level: sum(1 for r in results if r.get("risk_level") == level)
+        for level in ("High", "Medium", "Low")
+    }
+    denom = max(total, 1)
+    absences = [r["absences"] for r in results if r.get("absences") is not None]
+    output = {
+        **output,
+        "results": results,
+        "priority_plans": plans,
+        "summary_kpis": {
+            "total_students": total,
+            "high_risk_count": counts["High"],
+            "medium_risk_count": counts["Medium"],
+            "low_risk_count": counts["Low"],
+            "high_risk_pct": round(counts["High"] / denom * 100, 1),
+            "medium_risk_pct": round(counts["Medium"] / denom * 100, 1),
+            "low_risk_pct": round(counts["Low"] / denom * 100, 1),
+            "avg_risk_percent": round(
+                sum(float(r.get("risk_percent") or 0) for r in results) / denom, 1
+            )
+            if total
+            else 0.0,
+            "avg_absences": round(sum(absences) / len(absences), 1) if absences else None,
+        },
+    }
+    return output
+
+
+router = APIRouter(prefix="/api/v1", dependencies=[Depends(require_auth)])
 
 
 @app.get("/", tags=["Root"])
@@ -497,7 +652,15 @@ def get_sample_student_by_id(
 
 
 @router.post("/predict/single", response_model=SinglePredictionResponse, tags=["Predictions"])
-def predict_single(req: SinglePredictRequest) -> dict[str, Any]:
+def predict_single(
+    req: SinglePredictRequest, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
+    # Parent/unknown roles may only score their own student_id. A payload
+    # without student_id is a hypothetical/what-if record, not a real
+    # student, so it is allowed (documented limit).
+    payload_sid = str(req.student.get("student_id") or "").strip()
+    if payload_sid and not can_access_student(principal, payload_sid, req.student):
+        raise _forbidden("يمكنك عرض بيانات طالبك فقط.")
     try:
         norm_df = normalize_student_payload(req.student, horizon=req.horizon)
     except ValueError as exc:
@@ -542,7 +705,9 @@ def predict_single(req: SinglePredictRequest) -> dict[str, Any]:
 
 
 @router.post("/predict/batch", response_model=BatchPredictionResponse, tags=["Predictions"])
-def predict_batch(req: BatchPredictRequest) -> dict[str, Any]:
+def predict_batch(
+    req: BatchPredictRequest, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
     if not req.students:
         raise APIError(
             status_code=422,
@@ -567,13 +732,20 @@ def predict_batch(req: BatchPredictRequest) -> dict[str, Any]:
     validation = validate_uploaded_df(norm_df, early_cols, late_cols)
     scored_df = score_dataframe(norm_df, model, active_info["features_used"])
 
-    return _build_batch_outputs(scored_df, model, active_info, req.horizon, validation)
+    output = _build_batch_outputs(scored_df, model, active_info, req.horizon, validation)
+    class_by_student = {
+        str(s.get("student_id") or "").strip(): record_class_name(s)
+        for s in req.students
+        if isinstance(s, dict)
+    }
+    return _scope_batch_output(output, principal, class_by_student)
 
 
 @router.post("/predict/upload", response_model=BatchPredictionResponse, tags=["Predictions"])
 async def predict_upload(
     file: UploadFile = File(...),
     horizon: HorizonType = Form("early"),
+    principal: Principal = Depends(require_auth),
 ) -> dict[str, Any]:
     file_bytes = await file.read(settings.MAX_BODY_BYTES + 1)
     if len(file_bytes) > settings.MAX_BODY_BYTES:
@@ -619,11 +791,27 @@ async def predict_upload(
         work_df.insert(0, "student_id", [f"UPL-{i:04d}" for i in range(1, len(work_df) + 1)])
 
     scored_df = score_dataframe(work_df, model, active_info["features_used"])
-    return _build_batch_outputs(scored_df, model, active_info, horizon, validation)
+    output = _build_batch_outputs(scored_df, model, active_info, horizon, validation)
+    class_by_student = {}
+    for _, row in work_df.iterrows():
+        class_by_student[str(row.get("student_id", "")).strip()] = record_class_name(
+            {k: row.get(k) for k in ("class_name", "الفصل", "class", "الصف") if k in work_df.columns}
+        )
+    return _scope_batch_output(output, principal, class_by_student)
 
 
 @router.post("/reports/generate", response_model=ReportGenerationResponse, tags=["Reports & AI"])
-def reports_generate(req: ReportRequestSchema) -> dict[str, Any]:
+def reports_generate(
+    req: ReportRequestSchema, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
+    # Parent/unknown roles: only own student_id in any targeting field.
+    if not principal.unrestricted and principal.role != "teacher":
+        targeted = list(req.student_ids or [])
+        for payload in [req.student_payload] + list(req.students or []):
+            if isinstance(payload, dict) and payload.get("student_id"):
+                targeted.append(str(payload["student_id"]))
+        if any(not can_access_student(principal, sid) for sid in targeted):
+            raise _forbidden("يمكنك إنشاء تقارير طالبك فقط.")
     core_req = ReportGenerationRequest(**req.model_dump())
     try:
         return generate_report(core_req)
@@ -692,12 +880,13 @@ def _build_student_pdf(
         "name": str(student.get("الاسم") or "").strip(),
         "class_name": str(student.get("الفصل") or "").strip(),
         "photo_url": str(student.get("صورة_الطالب") or "").strip(),
+        "photo_consent": str(student.get("موافقة_الصورة") or "").strip(),
     }
     clean = {
         k: v
         for k, v in student.items()
         if k not in ("sync_status", "updated_at", "تقرير_PDF", "pdf_report_url",
-                     "الاسم", "الفصل", "صورة_الطالب")
+                     "الاسم", "الفصل", "صورة_الطالب", "موافقة_الصورة")
     }
     try:
         norm_df = normalize_student_payload(clean, horizon=horizon)
@@ -727,7 +916,27 @@ def _build_student_pdf(
             row, attrib["contrib_matrix"][0], attrib["orig_features"], top_k=3
         ),
     }
-    text, ai_used = generate_report_text(clean, prediction, plan, month)
+    subjects_meta: list[dict[str, Any]] = []
+    try:
+        cur = transport.get_subject_grades(student_id, month)
+        y, m = int(month[:4]), int(month[5:7])
+        prev_month = f"{y - (m == 1):04d}-{m - 1 or 12:02d}"
+        prev = transport.get_subject_grades(student_id, prev_month)
+        prev_map = {str(r.get("subject")): r.get("grade_percent")
+                    for r in (prev.get("rows") or prev.get("grades") or [])}
+        for r in (cur.get("rows") or cur.get("grades") or []):
+            subjects_meta.append({
+                "subject": r.get("subject"),
+                "grade_percent": r.get("grade_percent"),
+                "prev_grade_percent": prev_map.get(str(r.get("subject"))),
+                "teacher_notes": r.get("teacher_notes", ""),
+            })
+    except Exception:
+        subjects_meta = []
+    text, ai_used = generate_report_text(
+        clean, prediction, plan, month, subjects=subjects_meta or None,
+        meta={"subjects": subjects_meta, "photo_consent": identity["photo_consent"]},
+    )
     section = {
         "student_id": student_id,
         "month": month,
@@ -746,6 +955,8 @@ def _build_student_pdf(
             "G2": clean.get("G2"),
             "absences": clean.get("absences"),
             "failures": clean.get("failures"),
+            "subjects": subjects_meta,
+            "photo_consent": identity["photo_consent"],
         },
     }
     try:
@@ -767,7 +978,8 @@ def _build_student_pdf(
     pdf_bytes = render_student_pdf(student_id, sections, identity=identity)
     try:
         saved = transport.save_student_pdf(
-            student_id, base64.b64encode(pdf_bytes).decode("ascii")
+            student_id, base64.b64encode(pdf_bytes).decode("ascii"),
+            class_name=identity["class_name"],
         )
     except GoogleSheetsError as exc:
         raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
@@ -788,7 +1000,13 @@ def _build_student_pdf(
     response_model=StudentPdfReportResponse,
     tags=["Reports & AI"],
 )
-def student_pdf_report(req: StudentPdfReportRequest) -> dict[str, Any]:
+def student_pdf_report(
+    req: StudentPdfReportRequest, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
+    # Parent check happens before any sheet lookup (403, no existence leak
+    # beyond what the caller already typed).
+    if not can_access_student(principal, req.student_id):
+        raise _forbidden("يمكنك إنشاء تقرير طالبك فقط.")
     month = _validate_month(req.month)
     transport = _require_transport()
     try:
@@ -806,7 +1024,33 @@ def student_pdf_report(req: StudentPdfReportRequest) -> dict[str, Any]:
             error_code="STUDENT_NOT_FOUND",
             message_ar=f"الطالب {req.student_id} غير موجود في جدول Google Sheets.",
         )
+    if not can_access_student(principal, req.student_id, student):
+        raise _forbidden("هذا الطالب خارج فصلك المسجل.")
     return _build_student_pdf(transport, student, month, req.horizon)
+
+
+def _run_pdf_batch(
+    transport: AppsScriptTransport,
+    records: list[dict[str, Any]],
+    month: str,
+    horizon: HorizonType,
+    offset: int,
+    limit: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Generate PDFs for records[offset:offset+limit] (limit capped at 50)."""
+    reports: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    start = max(0, offset)
+    chunk = records[start : start + max(1, min(limit, 50))]
+    for student in chunk:
+        sid = str(student.get("student_id", "")).strip()
+        if not sid:
+            continue
+        try:
+            reports.append(_build_student_pdf(transport, student, month, horizon))
+        except APIError as exc:
+            errors.append({"student_id": sid, "error": exc.detail})
+    return reports, errors
 
 
 @router.post(
@@ -814,23 +1058,20 @@ def student_pdf_report(req: StudentPdfReportRequest) -> dict[str, Any]:
     response_model=StudentPdfBatchResponse,
     tags=["Reports & AI"],
 )
-def student_pdf_batch(req: StudentPdfBatchRequest) -> dict[str, Any]:
+def student_pdf_batch(
+    req: StudentPdfBatchRequest, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
     month = _validate_month(req.month)
     transport = _require_transport()
     try:
         records = transport.read_records("", "Students")
     except GoogleSheetsError as exc:
         raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
-    reports: list[dict[str, Any]] = []
-    errors: list[dict[str, str]] = []
-    for student in records[: max(1, min(req.limit, 50))]:
-        sid = str(student.get("student_id", "")).strip()
-        if not sid:
-            continue
-        try:
-            reports.append(_build_student_pdf(transport, student, month, req.horizon))
-        except APIError as exc:
-            errors.append({"student_id": sid, "error": exc.detail})
+    # Parent: only own student; teacher: only own class (see core/auth.py).
+    records = filter_records(principal, records)
+    reports, errors = _run_pdf_batch(
+        transport, records, month, req.horizon, req.offset, req.limit
+    )
     return {"month": month, "generated": len(reports), "reports": reports, "errors": errors}
 
 
@@ -843,8 +1084,9 @@ def reports_ai_status() -> dict[str, Any]:
 
 
 @router.post("/contacts/sync-access", tags=["Contacts & Email"])
-def contacts_sync_access() -> dict[str, Any]:
+def contacts_sync_access(principal: Principal = Depends(require_auth)) -> dict[str, Any]:
     """Share Drive reports per جهات_الاتصال (parent=file, teacher/admin=folder)."""
+    _require_roles(principal, ("admin", "counselor"))
     transport = _require_transport()
     try:
         return transport.sync_contacts_access()
@@ -853,7 +1095,10 @@ def contacts_sync_access() -> dict[str, Any]:
 
 
 @router.post("/reports/send-monthly-emails", tags=["Contacts & Email"])
-def send_monthly_emails(req: SendMonthlyEmailsRequest) -> dict[str, Any]:
+def send_monthly_emails(
+    req: SendMonthlyEmailsRequest, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
+    _require_roles(principal, ("admin", "counselor"))
     month = _validate_month(req.month)
     if req.test_mode and not req.test_emails:
         raise APIError(422, "test_mode requires test_emails.", "TEST_EMAILS_REQUIRED",
@@ -866,8 +1111,13 @@ def send_monthly_emails(req: SendMonthlyEmailsRequest) -> dict[str, Any]:
 
 
 @router.post("/reports/class-summary", tags=["Reports & AI"])
-def class_summary(req: ClassSummaryRequest) -> dict[str, Any]:
+def class_summary(
+    req: ClassSummaryRequest, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
     """Aggregate-only Gemini executive summary for a class/cohort."""
+    _require_roles(principal, ("admin", "counselor", "teacher"))
+    if principal.role == "teacher" and principal.class_name:
+        req = req.model_copy(update={"class_name": principal.class_name})
     month = _validate_month(req.month)
     transport = _require_transport()
     try:
@@ -880,7 +1130,7 @@ def class_summary(req: ClassSummaryRequest) -> dict[str, Any]:
     clean_records = [
         {k: v for k, v in r.items()
          if k not in ("sync_status", "updated_at", "تقرير_PDF", "pdf_report_url",
-                      "الاسم", "الفصل", "صورة_الطالب")}
+                      "الاسم", "الفصل", "صورة_الطالب", "موافقة_الصورة")}
         for r in records[:500]
     ]
     if not clean_records:
@@ -909,9 +1159,13 @@ def class_summary(req: ClassSummaryRequest) -> dict[str, Any]:
 
 
 @router.post("/reports/class-summary/structured", tags=["Reports & AI"])
-def class_summary_structured(req: ClassSummaryRequest) -> dict[str, Any]:
+def class_summary_structured(
+    req: ClassSummaryRequest, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
     """Structured Gemini JSON summary (proposal keys) + early-decline list."""
-    base = class_summary(req)
+    base = class_summary(req, principal)
+    if principal.role == "teacher" and principal.class_name:
+        req = req.model_copy(update={"class_name": principal.class_name})
     stats = dict(base["stats"])
     # Early decline needs scored rows with G2; recompute honestly from sheet.
     decline: list[dict[str, Any]] = []
@@ -924,7 +1178,7 @@ def class_summary_structured(req: ClassSummaryRequest) -> dict[str, Any]:
         clean_records = [
             {k: v for k, v in r.items()
              if k not in ("sync_status", "updated_at", "تقرير_PDF", "pdf_report_url",
-                          "الاسم", "الفصل", "صورة_الطالب")}
+                          "الاسم", "الفصل", "صورة_الطالب", "موافقة_الصورة")}
             for r in records[:500]
         ]
         norm_df = normalize_batch_payload(clean_records, horizon="late")
@@ -949,8 +1203,11 @@ def class_summary_structured(req: ClassSummaryRequest) -> dict[str, Any]:
 
 
 @router.post("/reports/data-quality", tags=["Reports & AI"])
-def reports_data_quality(req: DataQualityRequest) -> dict[str, Any]:
+def reports_data_quality(
+    req: DataQualityRequest, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
     """Data-quality monitor over sheet cohort (missing/duplicates/conflicts)."""
+    _require_roles(principal, ("admin", "counselor"))
     transport = _require_transport()
     try:
         records = transport.read_records("", "Students")
@@ -959,25 +1216,24 @@ def reports_data_quality(req: DataQualityRequest) -> dict[str, Any]:
     return data_quality_report(records[:1000])
 
 
-@router.post("/reports/followup-events", tags=["Contacts & Email"])
-def followup_events(req: FollowupEventsRequest) -> dict[str, Any]:
-    """Create Google Calendar follow-ups for high-risk students (IDs only)."""
-    transport = _require_transport()
-    try:
-        records = transport.read_records("", "Students")
-    except GoogleSheetsError as exc:
-        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+def _create_followups(
+    transport: AppsScriptTransport,
+    records: list[dict[str, Any]],
+    horizon: HorizonType,
+    limit: int,
+) -> dict[str, Any]:
+    """Score cohort, create Calendar follow-ups for high-risk (IDs only)."""
     clean_records = [
         {k: v for k, v in r.items()
          if k not in ("sync_status", "updated_at", "تقرير_PDF", "pdf_report_url",
-                      "الاسم", "الفصل", "صورة_الطالب")}
+                      "الاسم", "الفصل", "صورة_الطالب", "موافقة_الصورة")}
         for r in records[:500]
     ]
     if not clean_records:
         raise APIError(404, "No students found.", "NO_STUDENTS", "لا يوجد طلاب.")
     try:
-        norm_df = normalize_batch_payload(clean_records, horizon=req.horizon)
-        model, active_info, _ = get_model_and_info(req.horizon)
+        norm_df = normalize_batch_payload(clean_records, horizon=horizon)
+        model, active_info, _ = get_model_and_info(horizon)
         scored = score_dataframe(norm_df, model, active_info["features_used"])
         attrib = compute_local_attributions(
             scored, model, active_info["features_used"], active_info["categorical_cols"])
@@ -991,7 +1247,7 @@ def followup_events(req: FollowupEventsRequest) -> dict[str, Any]:
         drivers = get_top_drivers_list(
             row, attrib["contrib_matrix"][idx], attrib["orig_features"],
             unit_label=attrib["unit_label"], method_label=attrib["method_label"], top_k=3)
-        plan = generate_student_improvement_plan(row, horizon=req.horizon, top_drivers=drivers)
+        plan = generate_student_improvement_plan(row, horizon=horizon, top_drivers=drivers)
         actions = plan.get("immediate_actions_48h") or []
         first = actions[0].get("action_ar", "") if actions and isinstance(actions[0], dict) else ""
         items.append({
@@ -1000,13 +1256,27 @@ def followup_events(req: FollowupEventsRequest) -> dict[str, Any]:
             "action_ar": str(first)[:300],
         })
     items.sort(key=lambda x: x["risk_percent"], reverse=True)
-    items = items[: req.limit]
+    items = items[: limit]
     if not items:
         return {"created": 0, "skipped": 0, "message_ar": "لا يوجد طلاب خطورة عالية."}
     try:
         return transport.create_followup_events(items)
     except GoogleSheetsError as exc:
         raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+
+
+@router.post("/reports/followup-events", tags=["Contacts & Email"])
+def followup_events(
+    req: FollowupEventsRequest, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
+    """Create Google Calendar follow-ups for high-risk students (IDs only)."""
+    _require_roles(principal, ("admin", "counselor"))
+    transport = _require_transport()
+    try:
+        records = transport.read_records("", "Students")
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+    return _create_followups(transport, records, req.horizon, req.limit)
 
 
 @router.get("/sources", tags=["Evidence & Alignment"])
@@ -1038,8 +1308,20 @@ def sheets_status(sheet_id: str | None = Query(None)) -> dict[str, Any]:
         ) from exc
 
 
+def _scope_import_result(
+    result: dict[str, Any], principal: Principal
+) -> dict[str, Any]:
+    """Parent sees only own student; teacher only own class (core/auth.py)."""
+    if principal.unrestricted:
+        return result
+    records = filter_records(principal, list(result.get("records") or []))
+    return {**result, "records": records, "rows_imported": len(records)}
+
+
 @router.post("/sheets/import", response_model=SheetsImportResponse, tags=["Google Sheets"])
-async def sheets_import(request: Request) -> dict[str, Any]:
+async def sheets_import(
+    request: Request, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
     service = GoogleSheetsService()
     content_type = (request.headers.get("content-type") or "").lower()
 
@@ -1062,12 +1344,15 @@ async def sheets_import(request: Request) -> dict[str, Any]:
         sheet_id = form.get("sheet_id")
         worksheet_name = str(form.get("worksheet_name") or "Students")
         try:
-            return service.import_students(
-                sheet_id=str(sheet_id) if sheet_id else None,
-                worksheet_name=worksheet_name,
-                fallback_file_bytes=file_bytes,
-                fallback_filename=getattr(upload, "filename", "fallback.csv"),
-                horizon=horizon,
+            return _scope_import_result(
+                service.import_students(
+                    sheet_id=str(sheet_id) if sheet_id else None,
+                    worksheet_name=worksheet_name,
+                    fallback_file_bytes=file_bytes,
+                    fallback_filename=getattr(upload, "filename", "fallback.csv"),
+                    horizon=horizon,
+                ),
+                principal,
             )
         except ValueError as exc:
             raise APIError(
@@ -1102,12 +1387,15 @@ async def sheets_import(request: Request) -> dict[str, Any]:
         ) from exc
 
     try:
-        return service.import_students(
-            sheet_id=parsed_req.sheet_id,
-            worksheet_name=parsed_req.worksheet_name,
-            credentials_json=parsed_req.credentials_json,
-            horizon=parsed_req.horizon,
-            allow_fallback=parsed_req.allow_fallback,
+        return _scope_import_result(
+            service.import_students(
+                sheet_id=parsed_req.sheet_id,
+                worksheet_name=parsed_req.worksheet_name,
+                credentials_json=parsed_req.credentials_json,
+                horizon=parsed_req.horizon,
+                allow_fallback=parsed_req.allow_fallback,
+            ),
+            principal,
         )
     except GoogleSheetsCredentialError as exc:
         raise APIError(400, exc.message, "INVALID_SHEETS_CREDENTIALS", exc.message_ar) from exc
@@ -1118,7 +1406,11 @@ async def sheets_import(request: Request) -> dict[str, Any]:
 
 
 @router.post("/sheets/export", response_model=SheetsExportResponse, tags=["Google Sheets"])
-def sheets_export(req: SheetsExportRequest) -> dict[str, Any]:
+def sheets_export(
+    req: SheetsExportRequest, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
+    # Writing predictions/plans back to the sheet is staff-only.
+    _require_roles(principal, ("admin", "counselor", "teacher"))
     model, active_info, _ = get_model_and_info(req.horizon)
     feature_cols: list[str] = active_info["features_used"]
     cat_cols: list[str] = active_info["categorical_cols"]
@@ -1201,6 +1493,531 @@ def sheets_export(req: SheetsExportRequest) -> dict[str, Any]:
         raise APIError(503, exc.message, "SHEETS_UNAVAILABLE", exc.message_ar) from exc
     except GoogleSheetsError as exc:
         raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+
+
+# --------------------------------------------------------------------------
+# Magic-code auth endpoints
+# --------------------------------------------------------------------------
+
+def _require_auth_configured() -> str:
+    secret = get_settings().APP_SECRET.strip()
+    if not secret:
+        raise APIError(
+            status_code=503,
+            detail="auth_not_configured: APP_SECRET is not set on the server.",
+            error_code="AUTH_NOT_CONFIGURED",
+            message_ar="تسجيل الدخول غير مفعّل على الخادم بعد (APP_SECRET غير مضبوط).",
+        )
+    return secret
+
+
+@router.post(
+    "/auth/request-code", response_model=AuthRequestCodeResponse, tags=["Auth"]
+)
+def auth_request_code(req: AuthRequestCodeRequest) -> dict[str, Any]:
+    """Always generic success: never reveal whether the email is registered,
+    what role it has, or whether the webhook/email actually succeeded."""
+    _require_auth_configured()
+    email = normalize_email(req.email)
+    try:
+        transport = AppsScriptTransport.from_settings()
+        if transport is not None:
+            transport.send_login_code(
+                email, is_admin=is_admin_email(email, get_settings().admin_emails)
+            )
+    except Exception:
+        pass  # generic response regardless (no user enumeration)
+    return {
+        "sent": True,
+        "message_ar": "إذا كان هذا البريد مسجلًا لدينا فسيصلك رمز دخول مكوّن من 6 أرقام خلال دقائق.",
+    }
+
+
+@router.post(
+    "/auth/verify-code", response_model=AuthVerifyCodeResponse, tags=["Auth"]
+)
+def auth_verify_code(req: AuthVerifyCodeRequest) -> dict[str, Any]:
+    secret = _require_auth_configured()
+    email = normalize_email(req.email)
+    transport = _require_transport()
+    try:
+        data = transport.verify_login_code(
+            email,
+            req.code,
+            is_admin=is_admin_email(email, get_settings().admin_emails),
+        )
+    except GoogleSheetsError as exc:
+        lowered = exc.message.lower()
+        if any(k in lowered for k in ("invalid", "expired", "not_found", "code")):
+            raise APIError(
+                401, "Invalid or expired login code.", "INVALID_CODE",
+                "رمز الدخول غير صحيح أو منتهي الصلاحية.",
+            ) from exc
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+    if data.get("valid") is not True:
+        raise APIError(
+            401, "Invalid or expired login code.", "INVALID_CODE",
+            "رمز الدخول غير صحيح أو منتهي الصلاحية.",
+        )
+    role = resolve_role(email, data.get("role"), get_settings().admin_emails)
+    if not role:
+        raise APIError(
+            401, "Login code valid but no role is assigned.", "NO_ROLE",
+            "لم يتم تعيين دور لهذا البريد؛ تواصل مع إدارة المدرسة.",
+        )
+    student_id = str(data.get("student_id") or "").strip()
+    class_name = str(data.get("class_name") or data.get("الفصل") or "").strip()
+    name = str(data.get("name") or data.get("الاسم") or "").strip()
+    token = issue_token(
+        secret, email=email, role=role,
+        student_id=student_id, class_name=class_name, name=name,
+    )
+    return {
+        "token": token,
+        "token_type": "bearer",
+        "expires_in": TOKEN_TTL_SECONDS,
+        "email": email,
+        "role": role,
+        "student_id": student_id,
+        "class_name": class_name,
+        "name": name,
+    }
+
+
+@router.get("/auth/me", tags=["Auth"])
+def auth_me(principal: Principal = Depends(require_auth)) -> dict[str, Any]:
+    return {
+        "email": principal.email,
+        "role": principal.role,
+        "student_id": principal.student_id,
+        "class_name": principal.class_name,
+        "name": principal.name,
+        "auth_method": principal.auth_method,
+        "auth_enabled": bool(get_settings().APP_SECRET.strip()),
+    }
+
+
+# --------------------------------------------------------------------------
+# Report verification (public, no student data) + monthly run
+# --------------------------------------------------------------------------
+
+@router.get(
+    "/reports/verify/{report_number}",
+    response_model=VerifyReportResponse,
+    tags=["Reports & AI"],
+)
+def verify_report(report_number: str) -> dict[str, Any]:
+    """Public QR verification: validity/month/status only, never student data."""
+    number = report_number.strip()
+    match = re.fullmatch(r"RSA-(\d{4})(\d{2})-[A-Za-z0-9]+-\d{4}", number)
+    if not match:
+        return {"valid": False, "report_number": number, "month": None,
+                "issued_at": None, "status": "not_found"}
+    month = f"{match.group(1)}-{match.group(2)}"
+    transport = _require_transport()
+    try:
+        data = transport.verify_report(number)
+    except GoogleSheetsError as exc:
+        if "unauthorized" in exc.message.lower():
+            raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+        return {"valid": False, "report_number": number, "month": month,
+                "issued_at": None, "status": "not_found"}
+    valid = data.get("valid") is True
+    return {
+        "valid": valid,
+        "report_number": number,
+        "month": str(data.get("month") or month) if valid else month,
+        "issued_at": str(data["issued_at"]) if data.get("issued_at") else None,
+        "status": str(data.get("status") or ("issued" if valid else "not_found")),
+    }
+
+
+@router.post("/reports/monthly-run", tags=["Reports & AI"])
+def monthly_run(
+    req: MonthlyRunRequest, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
+    """One chunk of the monthly cycle: batch PDFs (offset/limit<=50), then
+    monthly emails + follow-up events. Emails/follow-ups default to the
+    first chunk only (offset==0) so paging never re-sends them; pass
+    send_emails/create_followups explicitly to override."""
+    _require_roles(principal, ("admin", "counselor"))
+    month = _validate_month(req.month)
+    if req.test_mode and not req.test_emails:
+        raise APIError(422, "test_mode requires test_emails.", "TEST_EMAILS_REQUIRED",
+                       "وضع التجربة يتطلب بريدًا تجريبيًا واحدًا على الأقل.")
+    transport = _require_transport()
+    try:
+        records = transport.read_records("", "Students")
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+    total = len(records)
+    reports, errors = _run_pdf_batch(
+        transport, records, month, req.horizon, req.offset, req.limit
+    )
+    next_offset = req.offset + req.limit
+    summary: dict[str, Any] = {
+        "month": month,
+        "offset": req.offset,
+        "limit": req.limit,
+        "total_students": total,
+        "generated": len(reports),
+        "reports": reports,
+        "errors": errors,
+        "next_offset": next_offset if next_offset < total else None,
+    }
+    send_emails = req.send_emails if req.send_emails is not None else req.offset == 0
+    if send_emails:
+        try:
+            summary["emails"] = transport.send_monthly_emails(
+                month, req.test_mode, req.test_emails
+            )
+        except GoogleSheetsError as exc:
+            summary["emails"] = {"error": exc.message, "message_ar": exc.message_ar}
+    else:
+        summary["emails"] = {"skipped": True,
+                             "reason": "not_first_chunk" if req.send_emails is None else "disabled"}
+    create_followups = (
+        req.create_followups if req.create_followups is not None else req.offset == 0
+    )
+    if create_followups:
+        try:
+            summary["followups"] = _create_followups(transport, records, req.horizon, 25)
+        except APIError as exc:
+            summary["followups"] = {"error": exc.detail, "message_ar": exc.message_ar}
+    else:
+        summary["followups"] = {"skipped": True,
+                                "reason": "not_first_chunk" if req.create_followups is None else "disabled"}
+    return summary
+
+
+# --------------------------------------------------------------------------
+# Ask (Gemini grounded in aggregate stats + decline IDs; rule fallback)
+# --------------------------------------------------------------------------
+
+def _cohort_snapshot(
+    records: list[dict[str, Any]], horizon: HorizonType
+) -> dict[str, Any]:
+    """Aggregate stats + ID-only leader lists. Names/classes never included."""
+    clean_records = [
+        {k: v for k, v in r.items()
+         if k not in ("sync_status", "updated_at", "تقرير_PDF", "pdf_report_url",
+                      "الاسم", "الفصل", "صورة_الطالب", "class_name", "name")}
+        for r in records[:500]
+    ]
+    if not clean_records:
+        raise APIError(404, "No students found.", "NO_STUDENTS", "لا يوجد طلاب.")
+    try:
+        norm_df = normalize_batch_payload(clean_records, horizon=horizon)
+        model, active_info, _ = get_model_and_info(horizon)
+        scored = score_dataframe(norm_df, model, active_info["features_used"])
+    except ValueError as exc:
+        raise APIError(422, f"Invalid student records: {exc}", "INVALID_STUDENT_PAYLOAD",
+                       "بيانات الطلاب في الشيت غير صالحة.") from exc
+    rows = scored.to_dict("records")
+    # Decline needs raw G1/G2 (early horizon drops G2 from scoring input).
+    risk_by_id = {str(r.get("student_id")): r for r in rows}
+    decline_rows = []
+    for raw in clean_records:
+        sid = str(raw.get("student_id") or "")
+        scored_row = risk_by_id.get(sid, {})
+        decline_rows.append({
+            "student_id": sid, "G1": raw.get("G1"), "G2": raw.get("G2"),
+            "risk_percent": scored_row.get("risk_percent"),
+            "risk_level": scored_row.get("risk_level", ""),
+        })
+    decline = early_decline_items(decline_rows)
+
+    def _leader(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "student_id": str(row.get("student_id", "")),
+            "risk_percent": round(float(row.get("risk_percent") or 0), 1),
+            "risk_level": str(row.get("risk_level", "")),
+            "absences": _safe_opt_float(row.get("absences")),
+            "G1": _safe_opt_float(row.get("G1")),
+            "G2": _safe_opt_float(row.get("G2")),
+        }
+
+    top_risk = [_leader(r) for r in sorted(
+        rows, key=lambda r: float(r.get("risk_percent") or 0), reverse=True)[:10]]
+    absence_leaders = [_leader(r) for r in sorted(
+        rows, key=lambda r: float(r.get("absences") or 0), reverse=True)[:10]]
+    total = len(rows)
+    stats = {
+        "total_students": total,
+        "high_risk_count": int((scored["risk_level"] == "High").sum()),
+        "medium_risk_count": int((scored["risk_level"] == "Medium").sum()),
+        "low_risk_count": int((scored["risk_level"] == "Low").sum()),
+        "avg_risk_percent": round(float(scored["risk_percent"].mean()), 1) if total else 0.0,
+        "avg_absences": round(float(pd.to_numeric(scored["absences"], errors="coerce").mean()), 1)
+        if "absences" in scored and scored["absences"].notna().any() else None,
+        "avg_G1": round(float(pd.to_numeric(scored["G1"], errors="coerce").mean()), 1)
+        if "G1" in scored and scored["G1"].notna().any() else None,
+        "early_decline_count": len(decline),
+    }
+    return {"stats": stats, "early_decline": decline,
+            "top_risk": top_risk, "absence_leaders": absence_leaders}
+
+
+def _ask_fallback(question: str, snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Rule-based Arabic answers for common questions (IDs only, no names)."""
+    q = question.strip().lower()
+    stats = snapshot["stats"]
+    decline = snapshot["early_decline"]
+    top_risk = snapshot["top_risk"]
+    absence = snapshot["absence_leaders"]
+    evidence: list[str] = []
+    actions: list[str] = []
+
+    if any(k in q for k in ("تراجع", "انخفض", "انخفاض", "decline", "drop")):
+        if decline:
+            listing = "، ".join(
+                f"{d['student_id']} (من {d['G1']} إلى {d['G2']}، تراجع {d['drop_points']})"
+                for d in decline[:10]
+            )
+            answer = f"تراجع {len(decline)} طالبًا من G1 إلى G2. الأكبر تراجعًا: {listing}."
+            evidence = [f"عدد المتراجعين: {len(decline)} من {stats['total_students']}"]
+            actions = ["مقابلة الطلاب المتراجعين خلال 48 ساعة ومراجعة أسباب التراجع مع المعلم."]
+        else:
+            answer = "لا يوجد تراجع مسجل من G1 إلى G2 في البيانات الحالية (أو درجات G2 غير متاحة بعد)."
+            evidence = [f"إجمالي الطلاب: {stats['total_students']}"]
+            actions = ["إدخال درجات G2 عند توفرها لإعادة فحص التراجع المبكر."]
+    elif any(k in q for k in ("غياب", "غائب", "حضور", "absence", "absent")):
+        listing = "، ".join(
+            f"{a['student_id']} ({a['absences']})" for a in absence[:5]
+            if a.get("absences") is not None
+        )
+        answer = (
+            f"متوسط الغياب {stats.get('avg_absences')} يومًا. الأعلى غيابًا: {listing or 'لا بيانات غياب'}."
+        )
+        evidence = [f"متوسط الغياب: {stats.get('avg_absences')}"]
+        actions = ["تواصل أسري أسبوعي مع الطلاب الأعلى غيابًا ومتابعة الحضور."]
+    elif any(k in q for k in ("خطورة", "أخطر", "اخطر", "خطر", "risk")):
+        listing = "، ".join(
+            f"{t['student_id']} ({t['risk_percent']}%)" for t in top_risk[:5]
+        )
+        answer = (
+            f"عدد الطلاب عاليي الخطورة {stats['high_risk_count']} من {stats['total_students']}. "
+            f"الأعلى خطورة: {listing}."
+        )
+        evidence = [
+            f"خطورة عالية: {stats['high_risk_count']} · متوسطة: {stats['medium_risk_count']} "
+            f"· منخفضة: {stats['low_risk_count']}",
+            f"متوسط نسبة الخطورة: {stats['avg_risk_percent']}%",
+        ]
+        actions = ["مراجعة خطط التدخل للطلاب عاليي الخطورة خلال 48 ساعة."]
+    elif any(k in q for k in ("عدد", "كم", "إجمالي", "اجمالي", "count", "how many")):
+        answer = (
+            f"إجمالي الطلاب {stats['total_students']}: خطورة عالية {stats['high_risk_count']}، "
+            f"متوسطة {stats['medium_risk_count']}، منخفضة {stats['low_risk_count']}، "
+            f"ومتراجعون مبكرًا {stats['early_decline_count']}."
+        )
+        evidence = [f"متوسط نسبة الخطورة: {stats['avg_risk_percent']}%"]
+        actions = ["متابعة أسبوعية لمؤشرات الخطورة والغياب والدرجات."]
+    else:
+        answer = (
+            f"شمل التقييم {stats['total_students']} طالبًا بمتوسط خطورة {stats['avg_risk_percent']}%: "
+            f"{stats['high_risk_count']} بخطورة عالية، {stats['medium_risk_count']} متوسطة، "
+            f"{stats['low_risk_count']} منخفضة، و{stats['early_decline_count']} متراجعًا مبكرًا. "
+            "اسأل عن التراجع أو أعلى خطورة أو الغياب أو العدد لتفاصيل أدق."
+        )
+        evidence = [
+            f"متوسط G1: {stats.get('avg_G1')}",
+            f"متوسط الغياب: {stats.get('avg_absences')}",
+        ]
+        actions = ["مراجعة الطلاب عاليي الخطورة والمتراجعين أسبوعيًا."]
+    return {
+        "answer_ar": answer,
+        "evidence": evidence,
+        "recommended_actions": actions,
+        "confidence": "متوسطة — إجابة قاعدية من إحصاءات مجمعة",
+    }
+
+
+def _ask_gemini(question: str, snapshot: dict[str, Any]) -> dict[str, Any] | None:
+    """Structured Gemini answer grounded ONLY in the snapshot (IDs, no names).
+    Reuses pdf_reports' Gemini caller (gemini-3.5-flash-lite + fallbacks)."""
+    from backend.core.pdf_reports import _call_gemini
+
+    prompt = (
+        "أنت محلل بيانات تربوي لنظام نجاح الطلاب في مدارس الرياض. أجب عن سؤال "
+        "المستخدم بالعربية اعتمادًا فقط على البيانات المجمعة التالية (معرفات "
+        "طلاب فقط دون أسماء)، وأعد JSON صالحًا فقط بالمفاتيح: answer_ar (نص)، "
+        "evidence (قائمة نصوص)، recommended_actions (قائمة)، confidence (نص). "
+        "قواعد: لا تخترع أرقامًا؛ الارتباط ليس سببية؛ لا تشخيص طبي أو نفسي؛ "
+        "لا قرار نهائي عن أي طالب.\n"
+        f"السؤال: {question}\n"
+        + json.dumps(snapshot, ensure_ascii=False)
+    )
+    text = _call_gemini(prompt)
+    if not text:
+        return None
+    try:
+        cleaned = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.MULTILINE).strip()
+        data = json.loads(cleaned)
+        if not isinstance(data, dict) or not str(data.get("answer_ar") or "").strip():
+            return None
+        return {
+            "answer_ar": str(data["answer_ar"]),
+            "evidence": [str(v) for v in data.get("evidence", []) if isinstance(v, (str, int, float))],
+            "recommended_actions": [
+                str(v) for v in data.get("recommended_actions", [])
+                if isinstance(v, (str, int, float))
+            ],
+            "confidence": str(data.get("confidence") or "متوسطة"),
+        }
+    except Exception:
+        return None
+
+
+@router.post("/reports/ask", tags=["Reports & AI"])
+def reports_ask(
+    req: AskRequest, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
+    """Ask about the cohort. Staff only (aggregate + decline IDs);
+    teachers are scoped to their class."""
+    _require_roles(principal, ("admin", "counselor", "teacher"))
+    transport = _require_transport()
+    try:
+        records = transport.read_records("", "Students")
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+    class_name = req.class_name
+    if principal.role == "teacher" and principal.class_name:
+        class_name = principal.class_name
+    if class_name:
+        records = [r for r in records if record_class_name(r) == class_name.strip()]
+    snapshot = _cohort_snapshot(records, req.horizon)
+    structured = _ask_gemini(req.question, snapshot)
+    ai_used = structured is not None
+    if structured is None:
+        structured = _ask_fallback(req.question, snapshot)
+    return {
+        "question": req.question,
+        **structured,
+        "ai_used": ai_used,
+        "stats": snapshot["stats"],
+        "early_decline": snapshot["early_decline"],
+        "top_risk": snapshot["top_risk"],
+    }
+
+
+# --------------------------------------------------------------------------
+# Interventions + subject grades (webhook-backed)
+# --------------------------------------------------------------------------
+
+def _webhook_payload(data: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in data.items() if k not in ("ok", "token")}
+
+
+def _webhook_list(data: dict[str, Any], *keys: str) -> list[Any]:
+    for key in keys:
+        value = data.get(key)
+        if isinstance(value, list):
+            return value
+    return []
+
+
+@router.post("/interventions", tags=["Interventions"])
+def create_intervention(
+    req: InterventionCreateRequest, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
+    _require_roles(principal, ("admin", "counselor", "teacher"))
+    transport = _require_transport()
+    payload = {
+        "student_id": req.student_id,
+        "action": req.action,
+        "result": req.result,
+        "notes": req.notes,
+        "created_by": principal.email,
+        "created_by_role": principal.role,
+    }
+    try:
+        data = transport.add_intervention(payload)
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+    return {"student_id": req.student_id, **_webhook_payload(data)}
+
+
+@router.get("/interventions", tags=["Interventions"])
+def list_interventions(
+    student_id: str | None = Query(None),
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    sid = (student_id or "").strip()
+    if principal.role not in ("admin", "counselor", "teacher", "service") \
+            and principal.auth_method != "none":
+        # Parent/unknown: own student only (forced when omitted).
+        if sid and not can_access_student(principal, sid):
+            raise _forbidden("يمكنك عرض تدخلات طالبك فقط.")
+        sid = principal.student_id
+    transport = _require_transport()
+    try:
+        data = transport.list_interventions(sid)
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+    items = _webhook_list(data, "interventions", "items", "records")
+    if sid:
+        items = [
+            i for i in items
+            if not isinstance(i, dict)
+            or str(i.get("student_id") or sid).strip() == sid
+        ]
+    return {"student_id": sid or None, "interventions": items, "count": len(items)}
+
+
+@router.post("/subject-grades", tags=["Subject Grades"])
+def upsert_subject_grade(
+    req: SubjectGradeRequest, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
+    _require_roles(principal, ("admin", "counselor", "teacher"))
+    transport = _require_transport()
+    payload = {
+        "student_id": req.student_id,
+        "month": req.month,
+        "subject": req.subject,
+        "grade_percent": req.grade_percent,
+        "teacher_notes": req.teacher_notes,
+        "entered_by": principal.email,
+        "entered_by_role": principal.role,
+    }
+    try:
+        data = transport.upsert_subject_grade(payload)
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+    return {**payload, **_webhook_payload(data)}
+
+
+@router.get("/subject-grades", tags=["Subject Grades"])
+def get_subject_grades(
+    student_id: str | None = Query(None),
+    month: str | None = Query(None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    sid = (student_id or "").strip()
+    if principal.role not in ("admin", "counselor", "teacher", "service") \
+            and principal.auth_method != "none":
+        if sid and not can_access_student(principal, sid):
+            raise _forbidden("يمكنك عرض درجات طالبك فقط.")
+        sid = principal.student_id
+    transport = _require_transport()
+    try:
+        data = transport.get_subject_grades(sid, month or "")
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+    grades = _webhook_list(data, "grades", "subject_grades", "items", "records")
+    if sid:
+        grades = [
+            g for g in grades
+            if not isinstance(g, dict)
+            or str(g.get("student_id") or sid).strip() == sid
+        ]
+    if month:
+        grades = [
+            g for g in grades
+            if not isinstance(g, dict) or str(g.get("month") or month).strip() == month
+        ]
+    return {"student_id": sid or None, "month": month, "grades": grades,
+            "count": len(grades)}
 
 
 app.include_router(router)

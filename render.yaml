@@ -1,16 +1,32 @@
 services:
   - type: web
     name: student-success-ai-api
-    runtime: python
-    pythonVersion: "3.12.3"
+    # Docker (not native Python): the Dockerfile fetches the IBM Plex Sans
+    # Arabic fonts at build time; they are not committed to Git, and PDF
+    # reports fail without them.
+    runtime: docker
+    dockerfilePath: ./Dockerfile
     plan: free
-    buildCommand: pip install -r requirements-api.txt
-    startCommand: uvicorn backend.api.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /api/v1/health
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.3
-      # Apps Script Web App /exec URL + shared SYNC_TOKEN (set in Render dashboard)
+      - key: APP_ENV
+        value: production
+      - key: PUBLIC_BASE_URL
+        value: https://student-success-ai-206.pages.dev
+      # QR payload base; pdf_reports appends /#/verify/<report_number>
+      - key: VERIFY_BASE_URL
+        value: https://student-success-ai-206.pages.dev
+      # Secrets / endpoints: set values in the Render dashboard only
+      # (sync: false = Render prompts for them, never commit values here).
+      - key: APP_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        sync: false
+      # Apps Script Web App /exec URL + shared SYNC_TOKEN
       - key: APPS_SCRIPT_WEBHOOK_URL
         sync: false
       - key: APPS_SCRIPT_SYNC_TOKEN

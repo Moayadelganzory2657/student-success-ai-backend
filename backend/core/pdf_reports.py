@@ -8,6 +8,43 @@ real data is used so the feature never breaks.
 The PDF accumulates one section per month: cover page + one new page per
 monthly report, rendered with reportlab + arabic-reshaper + python-bidi and
 the bundled IBM Plex Sans Arabic fonts (OFL, see assets/fonts/OFL.txt).
+
+Meta contract (what backend/api/main.py passes per monthly section)
+--------------------------------------------------------------------
+section = {
+  "month": "2026-12", "risk_level": "Low|Medium|High",
+  "risk_percent": float, "text": str, "generated_at": iso-str,
+  "meta": {
+    "subject": str, "G1": number, "G2": number,       # legacy single subject
+    "absences": int, "failures": int,
+    # NEW, optional — when present (non-empty list) the subject table,
+    # executive tiles, progress chart and AI prompt use ALL subjects:
+    "subjects": [
+      {"subject": "الرياضيات", "grade_percent": 82,
+       "prev_grade_percent": 74, "teacher_notes": "تحسّن ملحوظ"},
+      ...  # grade_percent/prev_grade_percent are 0-100 percentages;
+           # prev_grade_percent and teacher_notes may be omitted/None
+    ],
+    # NEW, optional — real photo is embedded ONLY when this is truthy
+    # (True / 1 / "نعم" / "yes" / "true"); otherwise the avatar is used.
+    # May also be passed as identity["photo_consent"]; an explicit
+    # meta.photo_consent on the latest section wins over identity.
+    "photo_consent": True,
+  },
+}
+identity = {"name": str, "class_name": str, "photo_url": str,
+            "photo_consent": bool (optional fallback)}
+
+generate_report_text(student, prediction, plan, month, subjects=..., meta=...)
+accepts the same subjects list (or meta dict containing it, or
+student["subjects"] / student["meta"]["subjects"]) so the AI prompt can
+summarise subjects. Only subject names + percentages reach the prompt —
+never the student name and never teacher_notes (free text may name people).
+
+QR verification: payload is
+  {VERIFY_BASE_URL or https://student-success-ai-206.pages.dev}/#/verify/<report_number>
+VERIFY_BASE_URL may be a bare origin, a ".../#/verify" prefix, or contain a
+"{report_number}" placeholder.
 """
 
 from __future__ import annotations
@@ -15,6 +52,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -45,6 +83,128 @@ REPORT_SECTIONS = [
     "مؤشرات متابعة الشهر القادم",
 ]
 
+# ------------------------------------------------- subjects / consent --
+
+DEFAULT_VERIFY_BASE_URL = "https://student-success-ai-206.pages.dev"
+
+_CONSENT_TRUE = {"نعم", "yes", "true", "1", "موافق", "موافقة"}
+
+
+def photo_consent_granted(value: Any) -> bool:
+    """True only for explicit consent: True / 1 / نعم / yes / true / موافق."""
+    if value is True:
+        return True
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value == 1
+    if isinstance(value, str):
+        return value.strip().lower() in _CONSENT_TRUE
+    return False
+
+
+def _to_percent(value: Any) -> float | None:
+    try:
+        number = float(str(value).strip().rstrip("%"))
+    except (TypeError, ValueError):
+        return None
+    return round(min(max(number, 0.0), 100.0), 1)
+
+
+def _fmt_pct(value: float | None) -> str:
+    if value is None:
+        return "—"
+    return f"{value:.0f}%" if float(value).is_integer() else f"{value:.1f}%"
+
+
+def normalize_subjects(raw: Any) -> list[dict[str, Any]]:
+    """Normalise meta.subjects to [{subject, grade_percent,
+    prev_grade_percent, teacher_notes}]; drops rows without a subject name
+    or a numeric grade_percent. Returns [] for missing/invalid input."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    subjects: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("subject") or item.get("name") or item.get("المادة") or "").strip()
+        grade = _to_percent(
+            item.get("grade_percent", item.get("grade", item.get("percent")))
+        )
+        if not name or grade is None:
+            continue
+        prev = _to_percent(
+            item.get("prev_grade_percent",
+                     item.get("prev_grade", item.get("previous_grade_percent")))
+        )
+        notes = str(item.get("teacher_notes") or item.get("notes") or "").strip()
+        subjects.append({
+            "subject": name,
+            "grade_percent": grade,
+            "prev_grade_percent": prev,
+            "teacher_notes": notes,
+            "delta_percent": round(grade - prev, 1) if prev is not None else None,
+        })
+    return subjects
+
+
+def subjects_summary(subjects: list[dict[str, Any]]) -> dict[str, Any]:
+    """Name-free summary for the AI prompt / tiles: percentages only,
+    teacher_notes deliberately excluded (free text may contain names)."""
+    if not subjects:
+        return {}
+    strongest = max(subjects, key=lambda s: s["grade_percent"])
+    needs = min(subjects, key=lambda s: s["grade_percent"])
+    prevs = [s["prev_grade_percent"] for s in subjects
+             if s["prev_grade_percent"] is not None]
+    return {
+        "subjects": [
+            {"subject": s["subject"], "grade_percent": s["grade_percent"],
+             "prev_grade_percent": s["prev_grade_percent"],
+             "delta_percent": s["delta_percent"]}
+            for s in subjects
+        ],
+        "average_percent": round(
+            sum(s["grade_percent"] for s in subjects) / len(subjects), 1),
+        "prev_average_percent": round(sum(prevs) / len(prevs), 1) if prevs else None,
+        "strongest_subject": strongest["subject"],
+        "strongest_percent": strongest["grade_percent"],
+        "needs_support_subject": needs["subject"],
+        "needs_support_percent": needs["grade_percent"],
+    }
+
+
+def _extract_subjects(
+    student: dict[str, Any] | None = None,
+    meta: dict[str, Any] | None = None,
+    subjects: Any = None,
+) -> list[dict[str, Any]]:
+    for candidate in (
+        subjects,
+        (meta or {}).get("subjects"),
+        (student or {}).get("subjects"),
+        ((student or {}).get("meta") or {}).get("subjects")
+        if isinstance((student or {}).get("meta"), dict) else None,
+    ):
+        normalized = normalize_subjects(candidate)
+        if normalized:
+            return normalized
+    return []
+
+
+def verify_url(report_no: str) -> str:
+    """QR payload: {VERIFY_BASE_URL}/#/verify/<report_number>."""
+    base = (
+        os.environ.get("VERIFY_BASE_URL", "").strip()
+        or str(getattr(get_settings(), "VERIFY_BASE_URL", "") or "").strip()
+        or DEFAULT_VERIFY_BASE_URL
+    )
+    if "{report_number}" in base:
+        return base.replace("{report_number}", report_no)
+    base = base.rstrip("/")
+    if base.endswith("/#/verify") or base.endswith("/verify"):
+        return f"{base}/{report_no}"
+    return f"{base}/#/verify/{report_no}"
+
+
 # ---------------------------------------------------------------- AI text --
 
 
@@ -62,8 +222,21 @@ def _student_facts(student: dict[str, Any], prediction: dict[str, Any]) -> dict[
     return facts
 
 
-def _gemini_prompt(student: dict[str, Any], prediction: dict[str, Any], plan: dict[str, Any], month: str) -> str:
+def _gemini_prompt(
+    student: dict[str, Any], prediction: dict[str, Any], plan: dict[str, Any],
+    month: str, subjects: list[dict[str, Any]] | None = None,
+) -> str:
     facts = _student_facts(student, prediction)
+    summary = subjects_summary(subjects or _extract_subjects(student))
+    subjects_block = ""
+    if summary:
+        subjects_block = (
+            "\n\nملخص المواد (نسب مئوية فقط، دون أسماء أشخاص):\n"
+            + json.dumps(summary, ensure_ascii=False)
+            + "\nقارن كل مادة بالشهر السابق عند توفر prev_grade_percent، واذكر أقوى مادة "
+              "(strongest_subject) والمادة الأكثر احتياجًا للدعم (needs_support_subject) "
+              "في ملخص الحالة ونقاط القوة، ووجّه خطة التدخل أساسًا للمادة الأضعف."
+        )
     return (
         "أنت أخصائي تربوي في مدارس الرياض تكتب تقرير متابعة شهري رسمي عن طالب "
         f"لشهر {month}. اكتب بالعربية الفصحى المهنية، وبأسلوب داعم غير وصمي.\n"
@@ -76,6 +249,7 @@ def _gemini_prompt(student: dict[str, Any], prediction: dict[str, Any], plan: di
         + "\n".join(f"## {s}" for s in REPORT_SECTIONS)
         + "\n\nبيانات الطالب والمؤشرات:\n"
         + json.dumps(facts, ensure_ascii=False)
+        + subjects_block
         + "\n\nخطة التحسين المقترحة من النظام:\n"
         + json.dumps(plan, ensure_ascii=False)[:4000]
     )
@@ -117,8 +291,23 @@ def _call_gemini(prompt: str) -> str | None:
         return None
 
 
-def _fallback_text(student: dict[str, Any], prediction: dict[str, Any], plan: dict[str, Any], month: str) -> str:
+def _fallback_text(
+    student: dict[str, Any], prediction: dict[str, Any], plan: dict[str, Any],
+    month: str, subjects: list[dict[str, Any]] | None = None,
+) -> str:
     facts = _student_facts(student, prediction)
+    summary = subjects_summary(subjects or _extract_subjects(student))
+    subjects_line = ""
+    if summary:
+        subjects_line = (
+            f" المعدل العام للمواد {_fmt_pct(summary['average_percent'])}"
+            + (f" مقابل {_fmt_pct(summary['prev_average_percent'])} الشهر السابق"
+               if summary["prev_average_percent"] is not None else "")
+            + f"؛ أقوى مادة {summary['strongest_subject']} "
+              f"({_fmt_pct(summary['strongest_percent'])})، والمادة الأكثر احتياجًا "
+              f"للدعم {summary['needs_support_subject']} "
+              f"({_fmt_pct(summary['needs_support_percent'])})."
+        )
     level = str(prediction.get("risk_level", ""))
     percent = prediction.get("risk_percent")
     actions = plan.get("immediate_actions_48h") or []
@@ -131,7 +320,8 @@ def _fallback_text(student: dict[str, Any], prediction: dict[str, Any], plan: di
     return (
         f"## ملخص الحالة\n"
         f"يتناول هذا التقرير حالة الطالب {facts.get('student_id')} في مادة {facts.get('subject', '—')} "
-        f"لشهر {month}. درجة خطورة التعثر التقديرية {percent}% (مستوى {RISK_AR.get(level, level)}). "
+        f"لشهر {month}. درجة خطورة التعثر التقديرية {percent}% (مستوى {RISK_AR.get(level, level)})."
+        f"{subjects_line} "
         "هذا المؤشر أداة إنذار مبكر احتمالية مساندة للقرار التربوي وليس حكمًا نهائيًا على الطالب.\n"
         f"## تحليل عوامل الخطر\nأبرز العوامل المؤثرة في المؤشر: {drivers}. "
         f"درجة الفترة الأولى G1 = {facts.get('G1', '—')}، وعدد مرات الغياب {facts.get('absences', '—')}، "
@@ -147,13 +337,20 @@ def _fallback_text(student: dict[str, Any], prediction: dict[str, Any], plan: di
 
 
 def generate_report_text(
-    student: dict[str, Any], prediction: dict[str, Any], plan: dict[str, Any], month: str
+    student: dict[str, Any], prediction: dict[str, Any], plan: dict[str, Any], month: str,
+    subjects: Any = None, meta: dict[str, Any] | None = None,
 ) -> tuple[str, bool]:
-    """Return (report_text, ai_used)."""
-    text = _call_gemini(_gemini_prompt(student, prediction, plan, month))
+    """Return (report_text, ai_used).
+
+    Pass the month's subjects either as subjects=[...] (meta.subjects shape),
+    meta={... "subjects": [...]}, or embedded in student["subjects"] /
+    student["meta"]["subjects"]; the prompt then includes a name-free
+    subjects summary (percentages + strongest / needs-support)."""
+    normalized = _extract_subjects(student, meta=meta, subjects=subjects)
+    text = _call_gemini(_gemini_prompt(student, prediction, plan, month, normalized))
     if text:
         return text, True
-    return _fallback_text(student, prediction, plan, month), False
+    return _fallback_text(student, prediction, plan, month, normalized), False
 
 
 # ------------------------------------------------------------- AI status --
@@ -272,9 +469,12 @@ def fetch_photo_png(url: str) -> bytes | None:
 
 
 def student_photo_png(identity: dict[str, Any] | None, student_id: str) -> bytes:
+    """Real photo ONLY with explicit consent (identity["photo_consent"] is
+    True/1/نعم/yes/true); in every other case — no consent key, لا, False,
+    empty — the illustrated avatar is used and the photo URL is not fetched."""
     identity = identity or {}
     photo_url = str(identity.get("photo_url") or "").strip()
-    if photo_url:
+    if photo_url and photo_consent_granted(identity.get("photo_consent")):
         fetched = fetch_photo_png(photo_url)
         if fetched:
             return fetched
@@ -555,20 +755,32 @@ def _graduation_cap_png(size: int = 240) -> bytes:
     return buffer.getvalue()
 
 
+def _section_avg_pct(section: dict[str, Any] | None) -> float | None:
+    """Average grade % for a month: mean of meta.subjects when present,
+    else legacy G1/G2 (each /20) mean."""
+    meta = (section or {}).get("meta") or {}
+    subjects = normalize_subjects(meta.get("subjects"))
+    if subjects:
+        return round(sum(s["grade_percent"] for s in subjects) / len(subjects), 1)
+    grades = []
+    for key in ("G1", "G2"):
+        try:
+            if meta.get(key) not in (None, ""):
+                grades.append(float(meta[key]))
+        except (TypeError, ValueError):
+            pass
+    if grades:
+        return round(sum(grades) / len(grades) / 20 * 100, 1)
+    return None
+
+
 def _progress_chart_png(sections: list[dict[str, Any]], width: int = 1200, height: int = 420) -> bytes | None:
-    """Line chart of average grade % (G1/G2) and risk % across months."""
+    """Line chart of average grade % (subjects, else G1/G2) and risk %."""
     points = []
     for s in sections:
-        meta = s.get("meta") or {}
-        grades = []
-        for key in ("G1", "G2"):
-            try:
-                if meta.get(key) not in (None, ""):
-                    grades.append(float(meta[key]))
-            except (TypeError, ValueError):
-                pass
-        if grades:
-            points.append((str(s.get("month", "")), round(sum(grades) / len(grades) / 20 * 100, 1),
+        avg = _section_avg_pct(s)
+        if avg is not None:
+            points.append((str(s.get("month", "")), avg,
                            float(s.get("risk_percent") or 0)))
     if len(points) < 2:
         return None
@@ -643,10 +855,15 @@ def render_student_pdf(
     class_name = str(identity.get("class_name") or "").strip()
     latest_month = str(sections[-1].get("month", "")) if sections else generated[:7]
     latest_report_no = report_number(student_id, latest_month)
+    # Photo consent: explicit meta.photo_consent on the latest section wins
+    # over identity["photo_consent"]; absent/false -> avatar, never fetched.
+    latest_meta = (sections[-1].get("meta") or {}) if sections else {}
+    if "photo_consent" in latest_meta:
+        identity = {**identity, "photo_consent": latest_meta.get("photo_consent")}
     photo_png = student_photo_png(identity, student_id)
-    verify_payload = pdf_url or (
-        f"{get_settings().PUBLIC_BASE_URL.rstrip('/')}/verify/{latest_report_no}"
-    )
+    # QR always verifies the report (pdf_url kept for call-site compat only).
+    _ = pdf_url
+    verify_payload = verify_url(latest_report_no)
     qr_png = make_qr_png(verify_payload)
 
     def footer(canvas, doc):
@@ -802,8 +1019,15 @@ def render_student_pdf(
         ]))
         story += [band, Spacer(1, 6 * mm)]
         meta = s.get("meta") or {}
+        subjects = normalize_subjects(meta.get("subjects"))
+        summary = subjects_summary(subjects)
+        subject_label = (
+            "، ".join(x["subject"] for x in subjects) if subjects
+            else str(meta.get("subject", "—"))
+        )
         meta_rows = [
-            [Paragraph(_shape("المادة"), cell_bold), Paragraph(_shape(str(meta.get("subject", "—"))), cell),
+            [Paragraph(_shape("المواد" if len(subjects) > 1 else "المادة"), cell_bold),
+             Paragraph(_shape(subject_label), cell),
              Paragraph(_shape("مستوى الخطورة"), cell_bold),
              Paragraph(_shape(f"{RISK_AR.get(level, level)} ({s.get('risk_percent', '—')}%)"), cell)],
             [Paragraph(_shape("درجة الفترة الأولى G1"), cell_bold),
@@ -838,16 +1062,22 @@ def render_student_pdf(
             except (TypeError, ValueError):
                 return None
 
-        grades = [g for g in (_num(meta.get("G1")), _num(meta.get("G2"))) if g is not None]
-        avg_pct = round(sum(grades) / len(grades) / 20 * 100) if grades else None
+        _ = _num  # legacy helper kept for the G1/G2 fallback below
+        avg_raw = _section_avg_pct(s)
+        avg_pct = round(avg_raw) if avg_raw is not None else None
         prev = sections[section_index - 1] if section_index > 0 else None
-        prev_meta = (prev or {}).get("meta") or {}
-        prev_grades = [g for g in (_num(prev_meta.get("G1")), _num(prev_meta.get("G2")))
-                       if g is not None]
-        prev_avg = round(sum(prev_grades) / len(prev_grades) / 20 * 100) if prev_grades else None
-        improvement = (
-            f"{avg_pct - prev_avg:+d}%" if avg_pct is not None and prev_avg is not None else "—"
-        )
+        # Previous-month comparison: same subjects' prev_grade_percent when
+        # supplied, else the previous section's average.
+        prev_raw = summary.get("prev_average_percent")
+        if prev_raw is None:
+            prev_raw = _section_avg_pct(prev)
+        prev_avg = round(prev_raw) if prev_raw is not None else None
+        if avg_raw is not None and prev_raw is not None:
+            diff = round(avg_raw - prev_raw, 1)
+            improvement = (f"{diff:+.0f}%" if float(diff).is_integer()
+                           else f"{diff:+.1f}%")
+        else:
+            improvement = "—"
         goals = {"Low": "4/5", "Medium": "2/5", "High": "1/5"}.get(level, "—")
         tile_value = ParagraphStyle("tileV", fontName=font_bold, fontSize=18, leading=24,
                                     textColor=colors.HexColor(NAVY), alignment=TA_RIGHT)
@@ -859,7 +1089,7 @@ def render_student_pdf(
                     Paragraph(_shape(label), tile_label)]
 
         tiles = Table(
-            [[_tile(f"{avg_pct}%" if avg_pct is not None else "—", "المعدل العام"),
+            [[_tile(_fmt_pct(avg_raw), "المعدل العام"),
               _tile(improvement, "التحسّن الشهري")],
              [_tile(f"{s.get('risk_percent', '—')}%", f"مؤشر الخطورة ({RISK_AR.get(level, level)})"),
               _tile(goals, "أهداف خطة التحسين (تقديري)")]],
@@ -903,32 +1133,72 @@ def render_student_pdf(
                 ]))
                 story.append(insight_table)
 
-        # Subject table with previous-month comparison (proposal)
-        subject = str(meta.get("subject") or "—")
-        subject_rows = [
-            [Paragraph(_shape("المادة"), cell_bold),
-             Paragraph(_shape("الشهر الحالي"), cell_bold),
-             Paragraph(_shape("الشهر السابق"), cell_bold),
-             Paragraph(_shape("التغيّر"), cell_bold)],
-            [Paragraph(_shape(subject), cell),
-             Paragraph(_shape(f"{avg_pct}%" if avg_pct is not None else "—"), cell),
-             Paragraph(_shape(f"{prev_avg}%" if prev_avg is not None else "—"), cell),
-             Paragraph(_shape(improvement), cell)],
-        ]
-        subject_table = Table(subject_rows, colWidths=[42.5 * mm] * 4)
+        # Subject table with previous-month comparison. Multi-subject when
+        # meta.subjects is present; otherwise the legacy single-subject row.
+        def _delta_text(delta: float | None) -> str:
+            if delta is None:
+                return "—"
+            sign = "+" if delta > 0 else ""
+            return f"{sign}{delta:.0f}%" if float(delta).is_integer() else f"{sign}{delta:.1f}%"
+
+        if subjects:
+            subject_rows = [[
+                Paragraph(_shape("المادة"), cell_bold),
+                Paragraph(_shape("الشهر الحالي"), cell_bold),
+                Paragraph(_shape("الشهر السابق"), cell_bold),
+                Paragraph(_shape("التغيّر"), cell_bold),
+                Paragraph(_shape("ملاحظات المعلم"), cell_bold),
+            ]]
+            for x in subjects:
+                subject_rows.append([
+                    Paragraph(_shape(x["subject"]), cell),
+                    Paragraph(_shape(_fmt_pct(x["grade_percent"])), cell),
+                    Paragraph(_shape(_fmt_pct(x["prev_grade_percent"])), cell),
+                    Paragraph(_shape(_delta_text(x["delta_percent"])), cell),
+                    Paragraph(_shape(x["teacher_notes"] or "—"), cell),
+                ])
+            subject_table = Table(
+                subject_rows, colWidths=[32 * mm, 24 * mm, 24 * mm, 20 * mm, 70 * mm],
+                repeatRows=1,
+            )
+            heading = "الأداء في المواد" if len(subjects) > 1 else "الأداء في المادة"
+            verdict = (
+                f"أقوى مادة: {summary['strongest_subject']} "
+                f"({_fmt_pct(summary['strongest_percent'])}) · المادة الأكثر احتياجًا "
+                f"للدعم: {summary['needs_support_subject']} "
+                f"({_fmt_pct(summary['needs_support_percent'])})"
+            )
+        else:
+            subject = str(meta.get("subject") or "—")
+            subject_rows = [
+                [Paragraph(_shape("المادة"), cell_bold),
+                 Paragraph(_shape("الشهر الحالي"), cell_bold),
+                 Paragraph(_shape("الشهر السابق"), cell_bold),
+                 Paragraph(_shape("التغيّر"), cell_bold)],
+                [Paragraph(_shape(subject), cell),
+                 Paragraph(_shape(f"{avg_pct}%" if avg_pct is not None else "—"), cell),
+                 Paragraph(_shape(f"{prev_avg}%" if prev_avg is not None else "—"), cell),
+                 Paragraph(_shape(improvement), cell)],
+            ]
+            subject_table = Table(subject_rows, colWidths=[42.5 * mm] * 4)
+            heading = "الأداء في المادة"
+            strongest = subject if avg_pct is not None and avg_pct >= 70 else "يُحدَّد بعد قياس مواد إضافية"
+            needs_support = subject if avg_pct is not None and avg_pct < 70 else "لا مادة حرجة حاليًا"
+            verdict = (
+                f"أقوى مادة: {strongest} · المادة الأكثر احتياجًا للدعم: "
+                f"{needs_support} · مهارات تحسّنت: المتابعة والانتظام · "
+                "مهارات تحتاج تدريبًا: إدارة وقت المذاكرة"
+            )
         subject_table.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(NAVY_2)),
             ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor(CANVAS)]),
             ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#d1d5db")),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
             ("TOPPADDING", (0, 0), (-1, -1), 7),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
         ]))
-        strongest = subject if avg_pct is not None and avg_pct >= 70 else "يُحدَّد بعد قياس مواد إضافية"
-        needs_support = subject if avg_pct is not None and avg_pct < 70 else "لا مادة حرجة حاليًا"
-        story += [Paragraph(_shape("الأداء في المادة"), h2), subject_table,
-                  Paragraph(_shape(f"أقوى مادة: {strongest} · المادة الأكثر احتياجًا للدعم: "
-                                   f"{needs_support} · مهارات تحسّنت: المتابعة والانتظام · "
-                                   "مهارات تحتاج تدريبًا: إدارة وقت المذاكرة"), body)]
+        story += [Paragraph(_shape(heading), h2), subject_table,
+                  Paragraph(_shape(verdict), body)]
 
         for heading, paragraphs in _parse_sections(str(s.get("text", ""))):
             story.append(Paragraph(_shape(heading), h2))

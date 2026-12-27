@@ -104,6 +104,22 @@ class Settings(BaseSettings):
     # restrict CORS; set APP_API_KEY to require X-API-Key on POST /api/v1/*.
     APP_ENV: Literal["development", "production"] = "development"
     APP_API_KEY: str = ""
+    # Magic-code auth (core/auth.py): set APP_SECRET (long random value, host
+    # env only) to enable login tokens + role scoping on /api/v1/*. While it
+    # is empty, auth endpoints return 503 auth_not_configured and existing
+    # behavior (optional X-API-Key gate) is unchanged.
+    APP_SECRET: str = ""
+    # Comma-separated emails that always receive role=admin after a valid
+    # login code, regardless of the contacts sheet.
+    ADMIN_EMAILS: str = "moayadelganzory@gmail.com"
+
+    @property
+    def admin_emails(self) -> set[str]:
+        return {
+            e.strip().lower()
+            for e in self.ADMIN_EMAILS.split(",")
+            if e.strip()
+        }
     RATE_LIMIT_PER_MINUTE: int = 120
     MAX_BODY_BYTES: int = 8 * 1024 * 1024
     # Public base URL used inside QR verification payloads (no personal data).

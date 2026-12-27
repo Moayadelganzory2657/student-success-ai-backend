@@ -272,9 +272,11 @@ class AppsScriptTransport:
         data = self._post("get_report_sections", student_id=student_id)
         return data.get("sections") or []
 
-    def save_student_pdf(self, student_id: str, pdf_base64: str) -> dict[str, Any]:
+    def save_student_pdf(self, student_id: str, pdf_base64: str,
+                         class_name: str = "") -> dict[str, Any]:
         return self._post(
-            "save_student_pdf", student_id=student_id, pdf_base64=pdf_base64
+            "save_student_pdf", student_id=student_id, pdf_base64=pdf_base64,
+            class_name=class_name,
         )
 
     # -- Contacts / access / email / calendar -----------------------------
@@ -296,6 +298,39 @@ class AppsScriptTransport:
 
     def create_followup_events(self, items: list[dict[str, Any]]) -> dict[str, Any]:
         return self._post("create_followup_events", items=items)
+
+    # -- Magic-code auth / report verification / interventions / grades ---
+    # Code.gs owns contacts + hashed login codes; these are thin proxies.
+    # ``is_admin`` tells the script the email is in backend ADMIN_EMAILS so
+    # it may issue a code even when the email is not in جهات_الاتصال.
+    def send_login_code(self, email: str, is_admin: bool = False) -> dict[str, Any]:
+        return self._post("send_login_code", email=email, is_admin=is_admin)
+
+    def verify_login_code(
+        self, email: str, code: str, is_admin: bool = False
+    ) -> dict[str, Any]:
+        return self._post(
+            "verify_login_code", email=email, code=code, is_admin=is_admin
+        )
+
+    def verify_report(self, report_number: str) -> dict[str, Any]:
+        return self._post("verify_report", report_number=report_number)
+
+    def add_intervention(self, intervention: dict[str, Any]) -> dict[str, Any]:
+        return self._post("add_intervention", intervention=intervention)
+
+    def list_interventions(self, student_id: str = "") -> dict[str, Any]:
+        return self._post("list_interventions", student_id=student_id)
+
+    def upsert_subject_grade(self, grade: dict[str, Any]) -> dict[str, Any]:
+        return self._post("upsert_subject_grade", grade=grade)
+
+    def get_subject_grades(
+        self, student_id: str = "", month: str = ""
+    ) -> dict[str, Any]:
+        return self._post(
+            "get_subject_grades", student_id=student_id, month=month
+        )
 
 
 def _plan_payloads(plans_by_id: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:

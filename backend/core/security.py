@@ -34,7 +34,13 @@ SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
 }
 
-_EXEMPT_POST_PATHS = {"/api/v1/health"}
+# Login-code endpoints must be reachable before a caller has any token/key;
+# they are rate-limited above and return generic responses (no enumeration).
+_EXEMPT_POST_PATHS = {
+    "/api/v1/health",
+    "/api/v1/auth/request-code",
+    "/api/v1/auth/verify-code",
+}
 
 
 class _RateLimiter:
@@ -118,7 +124,19 @@ class SecurityMiddleware(BaseHTTPMiddleware):
                                   "طلب غير صالح.")
             if self._api_key:
                 provided = request.headers.get("x-api-key", "")
-                if not provided or not hmac.compare_digest(provided, self._api_key):
+                # When magic-code auth is enabled (APP_SECRET set), a Bearer
+                # token is an alternative credential: the auth dependency in
+                # api/main.py verifies it (invalid token -> 401 there), so
+                # the API-key gate must not block it here.
+                bearer = request.headers.get("authorization", "")
+                has_bearer = (
+                    bool(get_settings().APP_SECRET.strip())
+                    and bearer.lower().startswith("bearer ")
+                    and bool(bearer[7:].strip())
+                )
+                if not has_bearer and (
+                    not provided or not hmac.compare_digest(provided, self._api_key)
+                ):
                     return _error(
                         401,
                         "Missing or invalid X-API-Key header.",
