@@ -13,6 +13,14 @@ from typing import Any, Literal, Protocol, runtime_checkable
 import httpx
 import pandas as pd
 
+from backend.core.arabic import (
+    canonicalize_record_keys,
+    normalize_category_value,
+    review_status_label_ar,
+    risk_label_ar,
+    sheet_name_candidates,
+    subject_label_ar,
+)
 from backend.core.config import get_settings
 from backend.core.ml_engine import (
     detect_pii_columns,
@@ -148,19 +156,35 @@ class GSpreadTransport:
     def read_records(self, sheet_id: str, worksheet_name: str) -> list[dict[str, Any]]:
         client = self._get_client()
         spreadsheet = client.open_by_key(sheet_id)
-        ws = spreadsheet.worksheet(worksheet_name)
-        return list(ws.get_all_records())
+        ws = None
+        for candidate in sheet_name_candidates(worksheet_name):
+            try:
+                ws = spreadsheet.worksheet(candidate)
+                break
+            except Exception:
+                continue
+        if ws is None:
+            ws = spreadsheet.worksheet(worksheet_name)  # raise the real error
+        # Arabic display headers -> machine keys for the API/ML layer.
+        return [canonicalize_record_keys(r) for r in ws.get_all_records()]
 
     def write_records(
         self, sheet_id: str, worksheet_name: str, rows: list[dict[str, Any]]
     ) -> int:
         client = self._get_client()
         spreadsheet = client.open_by_key(sheet_id)
-        try:
-            ws = spreadsheet.worksheet(worksheet_name)
-        except Exception:
+        ws = None
+        for candidate in sheet_name_candidates(worksheet_name):
+            try:
+                ws = spreadsheet.worksheet(candidate)
+                break
+            except Exception:
+                continue
+        if ws is None:
+            # New sheets are created with the Arabic name.
             ws = spreadsheet.add_worksheet(
-                title=worksheet_name, rows=max(len(rows) + 10, 100), cols=20
+                title=sheet_name_candidates(worksheet_name)[0],
+                rows=max(len(rows) + 10, 100), cols=20,
             )
         ws.clear()
         if not rows:
@@ -225,10 +249,13 @@ class AppsScriptTransport:
         if not isinstance(data, dict) or data.get("ok") is not True:
             error = str(data.get("error", "unknown_error")) if isinstance(data, dict) else "unknown_error"
             status = 401 if "unauthorized" in error else 502
+            message_ar = str(data.get("message_ar") or "") if isinstance(data, dict) else ""
             raise GoogleSheetsError(
                 f"Apps Script webhook error: {error}",
-                "فشلت مزامنة Google Sheets عبر Apps Script"
-                + ("؛ توكن المزامنة غير صحيح." if status == 401 else "."),
+                message_ar or (
+                    "فشلت مزامنة جداول البيانات"
+                    + ("؛ توكن المزامنة غير صحيح." if status == 401 else ".")
+                ),
                 status_code=status,
             )
         return data
@@ -363,7 +390,7 @@ def _plan_payloads(plans_by_id: dict[str, dict[str, Any]]) -> list[dict[str, Any
                     for k in kpis
                     if isinstance(k, dict)
                 ),
-                "review_status": "Pending Review",
+                "review_status": review_status_label_ar("Pending Review"),
             }
         )
     return payloads
@@ -410,7 +437,7 @@ def _dataframe_to_csv_b64(df: pd.DataFrame) -> str:
     return base64.b64encode(csv_bytes).decode("ascii")
 
 
-def _dataframe_to_xlsx_b64(df: pd.DataFrame, sheet_name: str = "AI_Intervention_Sync") -> str:
+def _dataframe_to_xlsx_b64(df: pd.DataFrame, sheet_name: str = "نتائج_الذكاء_الاصطناعي") -> str:
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
         df.to_excel(writer, sheet_name=sheet_name[:31], index=False)
@@ -476,7 +503,7 @@ class GoogleSheetsService:
     def import_students(
         self,
         sheet_id: str | None = None,
-        worksheet_name: str = "Students",
+        worksheet_name: str = "الطلاب",
         credentials_json: dict[str, Any] | str | None = None,
         fallback_file_bytes: bytes | None = None,
         fallback_filename: str | None = None,
@@ -495,7 +522,13 @@ class GoogleSheetsService:
             clean_df = _strip_pii_dataframe(raw_df)
             if "student_id" not in clean_df.columns:
                 clean_df.insert(0, "student_id", [f"GSH-{i:04d}" for i in range(1, len(clean_df) + 1)])
-            records = clean_df.where(pd.notna(clean_df), None).to_dict(orient="records")
+            for col in clean_df.columns:
+                clean_df[col] = clean_df[col].map(
+                    lambda v, c=col: normalize_category_value(c, v) or v)
+            records = [
+                canonicalize_record_keys(r)
+                for r in clean_df.where(pd.notna(clean_df), None).to_dict(orient="records")
+            ]
             return {
                 "mode": "local_fallback",
                 "source_format": fmt_info,
@@ -526,8 +559,14 @@ class GoogleSheetsService:
                 "تعذر الاتصال بـ Google Sheets بسبب نقص إعدادات المزامنة أو معرف الجدول مع تعطيل البديل المحلي.",
             )
 
-        raw_records = transport.read_records(sheet_id or "local_default", worksheet_name)
+        raw_records = [
+            canonicalize_record_keys(r)
+            for r in transport.read_records(sheet_id or "local_default", worksheet_name)
+        ]
         raw_df = pd.DataFrame(raw_records)
+        for col in raw_df.columns:
+            raw_df[col] = raw_df[col].map(
+                lambda v, c=col: normalize_category_value(c, v) or v)
         if raw_df.empty:
             diag = validate_uploaded_df(pd.DataFrame(columns=early_cols), early_cols, late_cols)
             diag["n_rows"] = 0
@@ -562,7 +601,7 @@ class GoogleSheetsService:
         sheet_id: str | None,
         scored_df: pd.DataFrame,
         plans_by_id: dict[str, dict[str, Any]],
-        worksheet_name: str = "AI_Intervention_Sync",
+        worksheet_name: str = "نتائج_الذكاء_الاصطناعي",
         credentials_json: dict[str, Any] | str | None = None,
         fmt: Literal["both", "csv", "xlsx"] = "both",
         allow_fallback: bool = True,
@@ -594,10 +633,23 @@ class GoogleSheetsService:
                 }
             )
 
-        export_out_df = pd.DataFrame(export_rows)
-        csv_b64 = _dataframe_to_csv_b64(export_out_df) if fmt in ("both", "csv") else None
+        # Downloaded CSV/Excel are end-user files: Arabic headers + values.
+        # export_rows (machine keys/values) still go to the webhook as-is.
+        file_df = pd.DataFrame(export_rows).rename(columns={
+            "student_id": "معرّف_الطالب", "subject": "المادة",
+            "risk_probability": "احتمال_الخطورة", "risk_percent": "نسبة_الخطورة",
+            "risk_level": "مستوى_الخطورة",
+            "top_risk_drivers": "أبرز_عوامل_الخطورة",
+            "immediate_action_48h": "إجراء_خلال_48_ساعة",
+            "grounded_source_ids": "معرّفات_المصادر", "synced_at": "وقت_المزامنة",
+        })
+        if not file_df.empty:
+            file_df["المادة"] = file_df["المادة"].map(subject_label_ar)
+            file_df["مستوى_الخطورة"] = file_df["مستوى_الخطورة"].map(risk_label_ar)
+        csv_b64 = _dataframe_to_csv_b64(file_df) if fmt in ("both", "csv") else None
         xlsx_b64 = (
-            _dataframe_to_xlsx_b64(export_out_df, sheet_name=worksheet_name)
+            _dataframe_to_xlsx_b64(
+                file_df, sheet_name=sheet_name_candidates(worksheet_name)[0])
             if fmt in ("both", "xlsx")
             else None
         )
@@ -639,7 +691,7 @@ class GoogleSheetsService:
             live_mode if use_live else "local_fallback"
         )
         msg_ar = (
-            f"تمت مزامنة {rows_synced} سجل طالب بنجاح مع ورقة '{worksheet_name}' في Google Sheets."
+            f"تمت مزامنة {rows_synced} سجل طالب بنجاح مع ورقة «{sheet_name_candidates(worksheet_name)[0]}»."
             if use_live
             else f"تم تجهيز {rows_synced} سجل طالب عبر البديل المحلي (CSV/Excel) مع إزالة جميع المعرفات الشخصية (PDPL)."
         )

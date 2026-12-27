@@ -1,1 +1,1 @@
-"""Backend package for Riyadh Schools AI Student Success & Early Intervention System."""
+"""Backend package for سند (SANAD) — student success & early-warning system."""

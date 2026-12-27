@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 import pandas as pd
 
+from backend.core.arabic import normalize_risk_level, risk_label_ar, subject_label_ar
 from backend.core.sources_catalog import get_source_by_id
 
 HorizonType = Literal["early", "late"]
@@ -72,7 +73,7 @@ def _make_rec(
     return {
         "id": rec_id,
         "domain": domain,
-        "category": f"{category_en} | {category_ar}",
+        "category": category_ar,
         "category_ar": category_ar,
         "category_en": category_en,
         "detail": f"{detail_ar} ({', '.join(source_ids)})",
@@ -96,7 +97,7 @@ def get_grounded_recommendations(
       - In 'late' mode, G3 is NEVER read or referenced.
     """
     recs: list[dict[str, Any]] = []
-    risk_level = _safe_str(row, "risk_level", "Low") or "Low"
+    risk_level = normalize_risk_level(_safe_str(row, "risk_level", "Low") or "Low")
 
     g1 = _safe_num(row, "G1")
     # Strict anti-leakage guard: read G2 ONLY in 'late' mode; never read G3
@@ -117,7 +118,7 @@ def get_grounded_recommendations(
     guardian = _safe_str(row, "guardian").lower()
     internet = _safe_str(row, "internet").lower()
     subject = _safe_str(row, "subject", "Course") or "Course"
-    subject_ar = "الرياضيات" if subject == "Math" else ("اللغة البرتغالية" if subject == "Portuguese" else subject)
+    subject_ar = subject_label_ar(subject)
 
     # 1. Tiered MTSS / PBIS + Psychosocial Triage (SW-03, BP-03)
     if risk_level == "High":
@@ -125,11 +126,11 @@ def get_grounded_recommendations(
             _make_rec(
                 rec_id="REC-TIER3-WRAP",
                 domain="behavioral_psychology",
-                category_ar="خطة دعم مكثفة متعددة التخصصات (المستوى الثالث MTSS/PBIS)",
+                category_ar="خطة دعم مكثفة متعددة التخصصات (المستوى الثالث)",
                 category_en="Tier 3 Intensive Individualized Support Plan",
                 detail_ar=(
                     "تفعيل خطة تدخل فردية موثقة لمدة 3 أسابيع بمراجعة نصف أسبوعية وفق نموذج الدعم متعدد المستويات "
-                    "(PBIS Tier 3) والتقييم النفسي الاجتماعي المبكر دون إجراءات عقابية."
+                    "والتقييم النفسي الاجتماعي المبكر دون إجراءات عقابية."
                 ),
                 detail_en=(
                     "Initiate a documented 3-week Tier 3 PBIS/MTSS individualized support plan with bi-weekly "
@@ -142,11 +143,11 @@ def get_grounded_recommendations(
             _make_rec(
                 rec_id="REC-SW-INTAKE",
                 domain="social_work",
-                category_ar="جلسة دراسة حالة اجتماعية وإرشادية (Casework Intake)",
+                category_ar="جلسة دراسة حالة اجتماعية وإرشادية",
                 category_en="Social Work Casework & Counseling Intake",
                 detail_ar=(
                     "عقد جلسة فردية مع الأخصائي الاجتماعي والمرشد الطلابي خلال 48–72 ساعة لاستكشاف العوائق "
-                    "الأسرية والنفسية والبيئية المحيطة بالطالب (منظور الشخص في البيئة PIE)."
+                    "الأسرية والنفسية والبيئية المحيطة بالطالب (منظور الشخص في البيئة)."
                 ),
                 detail_en=(
                     "Conduct a 1-on-1 social worker & school counselor intake within 48-72 hours using "
@@ -162,7 +163,7 @@ def get_grounded_recommendations(
             _make_rec(
                 rec_id="REC-ACAD-G1",
                 domain="behavioral_psychology",
-                category_ar="سقالات تعليمية وتدعيم المفاهيم الأساسية (G1)",
+                category_ar="سقالات تعليمية وتدعيم المفاهيم الأساسية",
                 category_en="Diagnostic Scaffolding for Period 1 Grade (G1)",
                 detail_ar=(
                     f"درجة الفترة الأولى في {subject_ar} ({g1:.0f}/20) دون عتبة الإتقان (10/20)؛ "
@@ -182,10 +183,10 @@ def get_grounded_recommendations(
                 _make_rec(
                     rec_id="REC-ACAD-G2-DROP",
                     domain="behavioral_psychology",
-                    category_ar="تدخل عاجل لمعالجة التراجع بين الفترتين (G2 < G1)",
+                    category_ar="تدخل عاجل لمعالجة التراجع بين الفترتين",
                     category_en="Period 2 Regression Recovery & Cognitive Reframing",
                     detail_ar=(
-                        f"لوحظ تراجع في الأداء بين الفترتين (G2={g2:.0f} مقابل G1={g1:.0f})؛ يُوصى بتشخيص "
+                        f"لوحظ تراجع في الأداء بين الفترتين (الثانية {g2:.0f} مقابل الأولى {g1:.0f})؛ يُوصى بتشخيص "
                         "أخطاء الاختبار الأخير وإعادة البناء المعرفي لقلق الاختبارات وتحويله إلى خطة مراجعة مركزة."
                     ),
                     detail_en=(
@@ -200,7 +201,7 @@ def get_grounded_recommendations(
                 _make_rec(
                     rec_id="REC-ACAD-G2-LOW",
                     domain="behavioral_psychology",
-                    category_ar="مراجعة مكثفة ما قبل الاختبار النهائي (G2 < 10)",
+                    category_ar="مراجعة مكثفة ما قبل الاختبار النهائي",
                     category_en="Intensive Pre-Final Remediation (Period 2)",
                     detail_ar=(
                         f"درجة الفترة الثانية ({g2:.0f}/20) ما زالت دون الحد الأدنى للنجاح؛ تفعيل مجموعات تقوية "
@@ -224,7 +225,7 @@ def get_grounded_recommendations(
                 category_en="Attendance-Barrier Mitigation & Check-In/Check-Out",
                 detail_ar=(
                     f"ارتفاع معدل الغياب ({absences:.0f} يوماً)؛ تفعيل متابعة الحضور الوقائية بالتعاون مع الأسرة "
-                    "ونظام المتابعة اليومية (Check-In/Check-Out) لتحديد مسببات التغيب ومعالجتها."
+                    "ونظام المتابعة اليومية لتحديد مسببات التغيب ومعالجتها."
                 ),
                 detail_en=(
                     f"Elevated absences ({absences:.0f} days); launch preventive school social work attendance "
@@ -269,8 +270,8 @@ def get_grounded_recommendations(
 
     # 5. Self-Regulated Learning & Peer Norms (BP-02, BP-04)
     if (studytime is not None and studytime <= 2) or (goout is not None and goout >= 4):
-        st_txt = f"studytime={studytime:.0f}/4" if studytime is not None else "نقص تنظيم وقت المذاكرة"
-        go_txt = f"، goout={goout:.0f}/5" if goout is not None else ""
+        st_txt = f"وقت المذاكرة {studytime:.0f}/4" if studytime is not None else "نقص تنظيم وقت المذاكرة"
+        go_txt = f"، الخروج الاجتماعي {goout:.0f}/5" if goout is not None else ""
         recs.append(
             _make_rec(
                 rec_id="REC-BP-SRL",
@@ -356,7 +357,7 @@ def get_grounded_recommendations(
             _make_rec(
                 rec_id="REC-TIER2-CICO",
                 domain="behavioral_psychology",
-                category_ar="متابعة وقائية موجهة (المستوى الثاني PBIS Tier 2)",
+                category_ar="متابعة وقائية موجهة (المستوى الثاني)",
                 category_en="Tier 2 Targeted Check-In / Check-Out",
                 detail_ar=(
                     "إجراء متابعة سريعة مع المعلم والمرشد خلال 10 أيام دراسية لمراجعة التقدم الأسبوعي "
@@ -376,7 +377,7 @@ def get_grounded_recommendations(
             _make_rec(
                 rec_id="REC-TIER1-MAINTAIN",
                 domain="behavioral_psychology",
-                category_ar="تعزيز الاستقرار الأكاديمي (المستوى الأول PBIS Tier 1)",
+                category_ar="تعزيز الاستقرار الأكاديمي (المستوى الأول)",
                 category_en="Tier 1 Positive Reinforcement & Momentum",
                 detail_ar=(
                     "الطالب ضمن المسار المستقر؛ الاستمرار في التعزيز الإيجابي الصفي والمراقبة الدورية "
@@ -408,7 +409,7 @@ def get_suggested_next_step(
     """Return top grounded next-step summary string for tabular exports."""
     recs = get_grounded_recommendations(row, horizon=horizon)
     top = recs[0]
-    return f"{top['category_en']} — {top['detail_ar']} [{', '.join(top['source_ids'])}]"
+    return f"{top['category_ar']} — {top['detail_ar']} [{', '.join(top['source_ids'])}]"
 
 
 def generate_student_improvement_plan(
@@ -425,14 +426,14 @@ def generate_student_improvement_plan(
     student_id = _safe_str(row, "student_id", "STU-UNKNOWN") or "STU-UNKNOWN"
     risk_prob = _safe_num(row, "risk_probability", 0.0) or 0.0
     risk_pct = _safe_num(row, "risk_percent", round(risk_prob * 100, 1)) or round(risk_prob * 100, 1)
-    risk_level = _safe_str(row, "risk_level", "Low") or "Low"
+    risk_level = normalize_risk_level(_safe_str(row, "risk_level", "Low") or "Low")
 
     g1 = _safe_num(row, "G1")
     g2 = _safe_num(row, "G2") if horizon == "late" else None
     absences = _safe_num(row, "absences")
     studytime = _safe_num(row, "studytime")
     subject = _safe_str(row, "subject", "Math") or "Math"
-    subject_ar = "الرياضيات" if subject == "Math" else ("اللغة البرتغالية" if subject == "Portuguese" else subject)
+    subject_ar = subject_label_ar(subject)
 
     recs = get_grounded_recommendations(row, horizon=horizon)
     sw_recs = [r for r in recs if r["domain"] == "social_work"]
@@ -452,13 +453,13 @@ def generate_student_improvement_plan(
     all_source_ids = [c["source_id"] for c in grounded_citations]
 
     if risk_level == "High":
-        priority_ar = "المستوى الثالث — تدخل عاجل ومكثف (PBIS Tier 3)"
+        priority_ar = "المستوى الثالث — تدخل عاجل ومكثف"
         priority_en = "Tier 3 — Urgent Intensive Wraparound Support"
     elif risk_level == "Medium":
-        priority_ar = "المستوى الثاني — متابعة موجهة وتعزيز منتظم (PBIS Tier 2)"
+        priority_ar = "المستوى الثاني — متابعة موجهة وتعزيز منتظم"
         priority_en = "Tier 2 — Targeted Check-In & Scaffolding"
     else:
-        priority_ar = "المستوى الأول — وقاية شاملة وتعزيز الاستمرار (PBIS Tier 1)"
+        priority_ar = "المستوى الأول — وقاية شاملة وتعزيز الاستمرار"
         priority_en = "Tier 1 — Universal Maintenance & Positive Reinforcement"
 
     driver_summary_ar = ""
@@ -473,7 +474,7 @@ def generate_student_improvement_plan(
     horizon_label_en = "Early (G1 only)" if horizon == "early" else "Late (G1 + G2)"
 
     exec_ar = (
-        f"الطالب ({student_id}) في مساق {subject_ar} مصنف ضمن فئة الخطورة ({risk_level}) باحتمالية تعثر {risk_pct:.1f}% "
+        f"الطالب ({student_id}) في مادة {subject_ar} مصنف ضمن فئة الخطورة ({risk_label_ar(risk_level)}) باحتمالية تعثر {risk_pct:.1f}% "
         f"في نمط التنبؤ {horizon_label_ar}.{driver_summary_ar} "
         f"تستهدف هذه الخطة التدخلية المباشرة رفع التحصيل والانتظام خلال 3 أسابيع استناداً إلى أطر الخدمة الاجتماعية وعلم النفس السلوكي."
     )
@@ -484,10 +485,10 @@ def generate_student_improvement_plan(
 
     # Learning Agentic AI 4-Stage Workflow (Dr. Sherif Tawfik, Lect 2-4 & Midterm Q7)
     telemetry_parts: list[str] = [
-        f"G1={g1:.0f}/20" if g1 is not None else "G1=غير متوفر",
+        f"درجة الفترة الأولى {g1:.0f}/20" if g1 is not None else "درجة الفترة الأولى غير متوفرة",
     ]
     if horizon == "late" and g2 is not None:
-        telemetry_parts.append(f"G2={g2:.0f}/20")
+        telemetry_parts.append(f"درجة الفترة الثانية {g2:.0f}/20")
     if absences is not None:
         telemetry_parts.append(f"الغياب={absences:.0f} أيام")
     telemetry_str = "، ".join(telemetry_parts)
@@ -496,9 +497,9 @@ def generate_student_improvement_plan(
         {
             "stage_id": "stage_1_perception",
             "stage_key": "perception",
-            "title_ar": "1. الإدراك والذاكرة المحدودة (Perception & Limited Memory AI)",
+            "title_ar": "1. الإدراك والذاكرة المحدودة",
             "title_en": "1. Perception & Limited Memory Telemetry",
-            "course_reference": "lect_2.pptx (Big Data 3Vs), lect_3_arabic.pptx (Slide 22), lect_4_new_arabic.pptx (Slides 33-35)",
+            "course_reference": "محتوى المقرر الأكاديمي",
             "summary_ar": (
                 f"رصد مدخلات الطالب المعزولة الهوية في النمط {horizon_label_ar} "
                 f"({telemetry_str}) مع استبعاد أي معرفات شخصية."
@@ -508,27 +509,27 @@ def generate_student_improvement_plan(
         {
             "stage_id": "stage_2_planning",
             "stage_key": "planning",
-            "title_ar": "2. وحدة التخطيط والتوجيه بالمنفعة (Planning & Utility-Based Risk Tiering)",
+            "title_ar": "2. وحدة التخطيط والتوجيه بالمنفعة",
             "title_en": "2. Planning & Utility-Based Risk Tiering",
-            "course_reference": "lect_4_new_arabic.pptx (Slides 12-17, 33-35), اجابة_اختبار_الميد_ترم_12_12_2026.pdf (Q7)",
+            "course_reference": "محتوى المقرر الأكاديمي",
             "summary_ar": f"تصنيف الخطورة إلى ({priority_ar}) بناءً على عتبات المنفعة غير المتماثلة (0.35 / 0.65) ومواءمة {len(recs)} تدخلات علمية مؤصلة.",
             "summary_en": f"Mapped probability ({risk_pct:.1f}%) to {priority_en} and selected {len(recs)} evidence-grounded interventions.",
         },
         {
             "stage_id": "stage_3_execution",
             "stage_key": "execution",
-            "title_ar": "3. وحدة التنفيذ متعددة الأدوار (Execution & Multi-Role Actions)",
+            "title_ar": "3. وحدة التنفيذ متعددة الأدوار",
             "title_en": "3. Execution & Coordinated Tool/Role Dispatch",
-            "course_reference": "lect_4_new_arabic.pptx (Slides 34-37), lect_2.pptx (SaaS/PaaS Execution)",
+            "course_reference": "محتوى المقرر الأكاديمي",
             "summary_ar": "توزيع مهام فورية خلال 48 ساعة ومعالم أسبوعية واضحة للمرشد، الأخصائي الاجتماعي، المعلم، وولي الأمر.",
             "summary_en": "Dispatched 48-hour actions and 3-week structured milestones across advisor, social worker, teacher, and guardian.",
         },
         {
             "stage_id": "stage_4_learning_feedback",
             "stage_key": "learning_feedback",
-            "title_ar": "4. وحدة التعلّم والتأمل والرقابة البشرية (Learning, Reflective Evaluation & HITL)",
+            "title_ar": "4. وحدة التعلّم والتأمل والرقابة البشرية",
             "title_en": "4. Learning, Reflective Evaluation & Human-in-the-Loop",
-            "course_reference": "lect_3_arabic.pptx (Slides 4-5), lect_4_new_arabic.pptx (Slides 18-22, 38-39), Midterm Q7",
+            "course_reference": "محتوى المقرر الأكاديمي",
             "summary_ar": "مراجعة بشرية إلزامية من المرشد/الأخصائي وتحديث مؤشرات الأداء أسبوعياً لإغلاق حلقة التعلّم المستمر.",
             "summary_en": "Requires counselor/educator approval and weekly KPI reassessment to close the reflective learning loop.",
         },
@@ -591,7 +592,7 @@ def generate_student_improvement_plan(
     ]
 
     # 3-Week Milestones
-    target_grade_label = "درجة الفترة الثانية (G2)" if horizon == "early" else "الاختبار النهائي (G3)"
+    target_grade_label = "درجة الفترة الثانية" if horizon == "early" else "الاختبار النهائي"
     weekly_milestones = [
         {
             "week_number": 1,
@@ -608,7 +609,7 @@ def generate_student_improvement_plan(
             "focus_ar": "التدعيم المكثف وتنمية التعلّم المنظّم ذاتياً",
             "focus_en": "Targeted Scaffolding & Self-Regulated Learning",
             "student_task_ar": f"حضور حصص التقوية في {subject_ar} وحل تدريبات تطبيقية تدريجية مع تقييم ذاتي أسبوعي.",
-            "educator_task_ar": "متابعة Check-In/Check-Out نصف أسبوعية وتقديم تغذية راجعة تعزيزية على التحسن الجزئي.",
+            "educator_task_ar": "متابعة نصف أسبوعية وتقديم تغذية راجعة تعزيزية على التحسن الجزئي.",
             "family_task_ar": "متابعة إنجاز ساعات المذاكرة المخططة والتواصل الأسبوعي مع المرشد.",
             "target_kpi_ar": "تحسن +20% في درجات الواجبات والاختبارات القصيرة + الالتزام بساعات المذاكرة المستهدفة.",
             "grounded_source_ids": [s for s in ["BP-01", "BP-02", "BP-03"] if s in all_source_ids] or all_source_ids[:2],
@@ -618,7 +619,7 @@ def generate_student_improvement_plan(
             "focus_ar": "قياس الأثر والتقييم التأملي وتثبيت المكاسب",
             "focus_en": "Impact Evaluation, Reflective Review & Gain Consolidation",
             "student_task_ar": f"اجتياز التقييم التكويني التجريبي استعداداً لـ {target_grade_label} وتوثيق استراتيجيات النجاح.",
-            "educator_task_ar": "إعادة احتساب مؤشر الخطورة وتحديث حالة المراجعة البشرية (Approved/In Progress/Modified).",
+            "educator_task_ar": "إعادة احتساب مؤشر الخطورة وتحديث حالة المراجعة البشرية (معتمدة/قيد التنفيذ/معدّلة).",
             "family_task_ar": "جلسة مراجعة أسرية-مدرسية لتقييم التحسن وتثبيت الخطة للفترة القادمة.",
             "target_kpi_ar": f"رفع الجاهزية نحو {target_grade_label} ≥ 12/20 (أو +3 درجات تحسن) وخفض الغياب إلى ≤ 1 يوم.",
             "grounded_source_ids": [s for s in ["SW-03", "BP-03", "BP-05"] if s in all_source_ids] or all_source_ids[:2],
@@ -632,7 +633,7 @@ def generate_student_improvement_plan(
         grade_baseline_str = f"{baseline_grade:.0f}/20"
         grade_target_str = f">= {target_grade}/20 (في {target_grade_label})"
     else:
-        grade_baseline_str = "N/A"
+        grade_baseline_str = "غير متوفر"
         grade_target_str = f">= 12/20 (في {target_grade_label})"
 
     study_base = f"{studytime:.0f}/4" if studytime is not None else "غير محدد"
@@ -644,7 +645,7 @@ def generate_student_improvement_plan(
             "metric_en": f"Academic Mastery Target ({'G2' if horizon == 'early' else 'G3'})",
             "baseline": grade_baseline_str,
             "target": grade_target_str,
-            "timeline": "3 أسابيع | 3 Weeks",
+            "timeline": "3 أسابيع",
         },
         {
             "metric_ar": "الالتزام بالحضور والحد من الغياب",
@@ -658,7 +659,7 @@ def generate_student_improvement_plan(
             "metric_en": "Weekly Self-Regulated Study Time",
             "baseline": study_base,
             "target": ">= المستوى 3 (5–10 ساعات أسبوعياً)",
-            "timeline": "3 أسابيع | 3 Weeks",
+            "timeline": "3 أسابيع",
         },
     ]
 
@@ -668,6 +669,7 @@ def generate_student_improvement_plan(
         "risk_probability": round(risk_prob, 4),
         "risk_percent": round(risk_pct, 1),
         "risk_level": risk_level,
+        "risk_level_ar": risk_label_ar(risk_level),
         "priority_tier_ar": priority_ar,
         "priority_tier_en": priority_en,
         "executive_summary_ar": exec_ar,
@@ -680,7 +682,7 @@ def generate_student_improvement_plan(
         "behavioral_psychology_interventions": bp_recs,
         "grounded_citations": grounded_citations,
         "human_in_the_loop_notice_ar": (
-            "إشعار حوكمة الإنسان في الحلقة (HITL) وPDPL: هذه الخطة توصية مساندة مبنية على احتمالات التعلم الآلي "
+            "إشعار الرقابة البشرية وحماية البيانات الشخصية: هذه الخطة توصية مساندة مبنية على احتمالات التعلم الآلي "
             "ومصادر الخدمة الاجتماعية وعلم النفس الموثقة، وتخضع للاعتماد والتكييف من قبل المرشد التربوي والأخصائي الاجتماعي."
         ),
         "human_in_the_loop_notice_en": (

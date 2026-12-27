@@ -1,4 +1,4 @@
-"""FastAPI entrypoint exposing Riyadh Schools AI ML, interventions, reports, and Google Sheets sync."""
+"""FastAPI entrypoint for سند (SANAD): ML, interventions, reports, Google Sheets sync."""
 
 from __future__ import annotations
 
@@ -80,6 +80,14 @@ from backend.core.pdf_reports import (
     render_student_pdf,
     report_number,
 )
+from backend.core.arabic import (
+    horizon_label_ar,
+    ROLE_AR,
+    normalize_horizon,
+    normalize_risk_level,
+    risk_label_ar,
+    subject_label_ar,
+)
 from backend.core.auth import (
     TOKEN_TTL_SECONDS,
     Principal,
@@ -102,6 +110,7 @@ from backend.core.interventions import (
 )
 from backend.core.ml_engine import (
     FEATURE_DEFAULTS,
+    FEATURE_LABELS_AR,
     FEATURE_METADATA,
     STUDENT_PRESETS,
     compute_local_attributions,
@@ -148,9 +157,9 @@ app = FastAPI(
     title=settings.APP_NAME,
     version=settings.APP_VERSION,
     description=(
-        "Production-oriented FastAPI backend for Riyadh Schools AI Student Success & Early Intervention. "
-        "Exposes Early/Late ML scoring, local explainability, Social Work & Behavioral Psychology grounded "
-        "improvement plans, configurable PDPL-safe AI/local reports, and Google Sheets sync."
+        "الخادم الخلفي لنظام سند لنجاح الطلاب والإنذار المبكر — سندٌ لكل طالب.. نحو النجاح: "
+        "تنبؤ مبكر ومتأخر، تفسير محلي، خطط تحسين مؤصلة في الخدمة الاجتماعية "
+        "وعلم النفس السلوكي، تقارير ذكاء اصطناعي آمنة للخصوصية، ومزامنة جداول البيانات."
     ),
     docs_url=None if settings.APP_ENV == "production" else "/docs",
     redoc_url=None if settings.APP_ENV == "production" else "/redoc",
@@ -209,6 +218,22 @@ async def _unhandled_error_handler(_request: Request, _exc: Exception) -> JSONRe
     )
 
 
+_HTTP_MESSAGE_AR = {
+    400: "طلب غير صالح.",
+    401: "يلزم تسجيل الدخول للوصول إلى هذه الخدمة.",
+    403: "ليس لديك صلاحية للوصول إلى هذه البيانات.",
+    404: "العنصر المطلوب غير موجود.",
+    405: "طريقة الطلب غير مسموحة.",
+    413: "حجم الطلب أكبر من الحد المسموح.",
+    422: "بيانات الطلب غير مكتملة أو خارج النطاق المسموح.",
+    429: "تم تجاوز حد الطلبات المسموح؛ حاول بعد دقيقة.",
+    500: "حدث خطأ داخلي في الخادم؛ حاول مرة أخرى.",
+    503: "الخدمة غير متاحة مؤقتًا؛ حاول لاحقًا.",
+}
+
+
+@app.exception_handler(404)
+@app.exception_handler(405)
 @app.exception_handler(HTTPException)
 async def _http_exception_handler(_request: Request, exc: HTTPException) -> JSONResponse:
     return JSONResponse(
@@ -216,7 +241,8 @@ async def _http_exception_handler(_request: Request, exc: HTTPException) -> JSON
         content={
             "detail": str(exc.detail),
             "error_code": f"HTTP_{exc.status_code}",
-            "message_ar": str(exc.detail),
+            "message_ar": _HTTP_MESSAGE_AR.get(
+                exc.status_code, "حدث خطأ أثناء معالجة الطلب؛ حاول مرة أخرى."),
         },
     )
 
@@ -287,7 +313,8 @@ def _build_batch_outputs(
         results.append(
             {
                 "student_id": str(row["student_id"]),
-                "subject": str(row.get("subject", "N/A")),
+                "subject": str(row.get("subject", "Math")),
+                "subject_ar": subject_label_ar(row.get("subject")),
                 "G1": _safe_opt_float(row.get("G1")),
                 "G2": g2_val,
                 "absences": _safe_opt_float(row.get("absences")),
@@ -296,6 +323,7 @@ def _build_batch_outputs(
                 "risk_probability": float(row["risk_probability"]),
                 "risk_percent": float(row["risk_percent"]),
                 "risk_level": str(row["risk_level"]),
+                "risk_level_ar": risk_label_ar(row["risk_level"]),
                 "top_risk_drivers": top_str,
                 "top_drivers": drivers_list,
                 "suggested_next_step": next_step,
@@ -476,7 +504,7 @@ def root_info() -> dict[str, Any]:
         "version": settings.APP_VERSION,
         "docs_url": "/docs",
         "health_url": "/api/v1/health",
-        "poc_disclaimer": POC_DISCLAIMER_EN,
+        "poc_disclaimer": POC_DISCLAIMER_AR,
         "poc_disclaimer_ar": POC_DISCLAIMER_AR,
     }
 
@@ -502,7 +530,7 @@ def get_metrics() -> dict[str, Any]:
     _, _, metrics = load_models_and_metrics()
     return {
         **metrics,
-        "poc_disclaimer": POC_DISCLAIMER_EN,
+        "poc_disclaimer": POC_DISCLAIMER_AR,
         "poc_disclaimer_ar": POC_DISCLAIMER_AR,
     }
 
@@ -518,11 +546,14 @@ def get_presets() -> dict[str, Any]:
 
 @router.get("/students/sample", response_model=SampleStudentsResponse, tags=["ML Engine"])
 def get_sample_students(
-    horizon: HorizonType = Query("early"),
+    horizon: str = Query("early"),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
-    risk_level: Literal["High", "Medium", "Low"] | None = Query(None),
+    risk_level: str | None = Query(None),
 ) -> dict[str, Any]:
+    horizon = normalize_horizon(horizon)  # Arabic مبكر/متأخر accepted
+    if risk_level is not None:
+        risk_level = normalize_risk_level(risk_level)
     model, active_info, _ = get_model_and_info(horizon)
     feature_cols: list[str] = active_info["features_used"]
     cat_cols: list[str] = active_info["categorical_cols"]
@@ -561,7 +592,8 @@ def get_sample_students(
         students_out.append(
             {
                 "student_id": str(row["student_id"]),
-                "subject": str(row.get("subject", "N/A")),
+                "subject": str(row.get("subject", "Math")),
+                "subject_ar": subject_label_ar(row.get("subject")),
                 "G1": _safe_opt_float(row.get("G1")),
                 "G2": _safe_opt_float(row.get("G2")) if horizon == "late" else None,
                 "absences": _safe_opt_float(row.get("absences")),
@@ -570,6 +602,7 @@ def get_sample_students(
                 "risk_probability": float(row["risk_probability"]),
                 "risk_percent": float(row["risk_percent"]),
                 "risk_level": str(row["risk_level"]),
+                "risk_level_ar": risk_label_ar(row["risk_level"]),
                 "top_risk_drivers": format_top_drivers(
                     row, attrib["contrib_matrix"][idx], attrib["orig_features"], top_k=3
                 ),
@@ -602,8 +635,9 @@ def get_sample_students(
 @router.get("/students/sample/{student_id}", response_model=SinglePredictionResponse, tags=["ML Engine"])
 def get_sample_student_by_id(
     student_id: str,
-    horizon: HorizonType = Query("early"),
+    horizon: str = Query("early"),
 ) -> dict[str, Any]:
+    horizon = normalize_horizon(horizon)
     raw_df = load_default_data()
     matches = raw_df[raw_df["student_id"].astype(str) == str(student_id).strip()]
     if matches.empty:
@@ -645,6 +679,7 @@ def get_sample_student_by_id(
         "risk_probability": float(row["risk_probability"]),
         "risk_percent": float(row["risk_percent"]),
         "risk_level": str(row["risk_level"]),
+        "risk_level_ar": risk_label_ar(row["risk_level"]),
         "top_drivers": drivers,
         "improvement_plan": plan,
         "recommendations": recs,
@@ -668,7 +703,7 @@ def predict_single(
             status_code=422,
             detail=str(exc),
             error_code="INVALID_STUDENT_PAYLOAD",
-            message_ar=f"خطأ في التحقق من بيانات الطالب: {exc}",
+            message_ar="بيانات الطالب غير صالحة؛ راجع الحقول والقيم المسموحة.",
         ) from exc
 
     model, active_info, _ = get_model_and_info(req.horizon)
@@ -698,6 +733,7 @@ def predict_single(
         "risk_probability": float(row["risk_probability"]),
         "risk_percent": float(row["risk_percent"]),
         "risk_level": str(row["risk_level"]),
+        "risk_level_ar": risk_label_ar(row["risk_level"]),
         "top_drivers": drivers,
         "improvement_plan": plan,
         "recommendations": recs,
@@ -723,7 +759,7 @@ def predict_batch(
             status_code=422,
             detail=str(exc),
             error_code="INVALID_BATCH_PAYLOAD",
-            message_ar=f"خطأ في التحقق من بيانات الدفعة: {exc}",
+            message_ar="بيانات دفعة الطلاب غير صالحة؛ راجع الحقول والقيم المسموحة.",
         ) from exc
 
     model, active_info, metrics = get_model_and_info(req.horizon)
@@ -744,9 +780,10 @@ def predict_batch(
 @router.post("/predict/upload", response_model=BatchPredictionResponse, tags=["Predictions"])
 async def predict_upload(
     file: UploadFile = File(...),
-    horizon: HorizonType = Form("early"),
+    horizon: str = Form("early"),
     principal: Principal = Depends(require_auth),
 ) -> dict[str, Any]:
+    horizon = normalize_horizon(horizon)
     file_bytes = await file.read(settings.MAX_BODY_BYTES + 1)
     if len(file_bytes) > settings.MAX_BODY_BYTES:
         raise APIError(413, 'Uploaded file too large.', 'PAYLOAD_TOO_LARGE',
@@ -758,7 +795,7 @@ async def predict_upload(
             status_code=400,
             detail=str(exc),
             error_code="INVALID_UPLOAD_FILE",
-            message_ar=f"تعذر قراءة الملف المرفوع: {exc}",
+            message_ar="تعذر قراءة الملف المرفوع؛ تأكد أنه ملف CSV أو Excel صالح.",
         ) from exc
 
     if len(raw_df) == 0:
@@ -781,7 +818,10 @@ async def predict_upload(
             status_code=422,
             detail=f"Missing required {horizon} prediction columns: {missing_req}",
             error_code="MISSING_REQUIRED_COLUMNS",
-            message_ar=f"الأعمدة المطلوبة للتنبؤ ({horizon}) ناقصة: {missing_req}",
+            message_ar=(
+                f"الأعمدة المطلوبة للتنبؤ {horizon_label_ar(horizon)} ناقصة: "
+                + "، ".join(FEATURE_LABELS_AR.get(c, c) for c in missing_req)
+            ),
         )
 
     work_df = raw_df.drop(columns=["G3"], errors="ignore")
@@ -820,7 +860,7 @@ def reports_generate(
             status_code=422,
             detail=str(exc),
             error_code="INVALID_REPORT_TARGET",
-            message_ar=f"بيانات طلب التقرير غير صالحة: {exc}",
+            message_ar="بيانات طلب التقرير غير صالحة؛ راجع الطلاب المستهدفين.",
         ) from exc
     except AIReporterError as exc:
         raise APIError(
@@ -846,7 +886,7 @@ def _validate_month(month: str | None) -> str:
             status_code=422,
             detail=f"Invalid month '{value}', expected YYYY-MM.",
             error_code="INVALID_MONTH",
-            message_ar="صيغة الشهر غير صالحة؛ المطلوب YYYY-MM.",
+            message_ar="صيغة الشهر غير صالحة؛ المطلوب سنة-شهر مثل 2026-12.",
         )
     return value
 
@@ -858,7 +898,7 @@ def _require_transport() -> AppsScriptTransport:
             status_code=503,
             detail="Apps Script webhook is not configured on the server.",
             error_code="SHEETS_WEBHOOK_NOT_CONFIGURED",
-            message_ar="رابط مزامنة Google Sheets غير مضبوط على الخادم.",
+            message_ar="رابط مزامنة جداول البيانات غير مضبوط على الخادم.",
         )
     return transport
 
@@ -895,7 +935,7 @@ def _build_student_pdf(
             status_code=422,
             detail=f"Invalid student record {student_id}: {exc}",
             error_code="INVALID_STUDENT_PAYLOAD",
-            message_ar=f"بيانات الطالب {student_id} في الشيت غير صالحة: {exc}",
+            message_ar=f"بيانات الطالب {student_id} في جدول البيانات غير صالحة.",
         ) from exc
 
     model, active_info, _ = get_model_and_info(horizon)
@@ -991,6 +1031,7 @@ def _build_student_pdf(
         "months_included": sorted(str(s.get("month")) for s in sections),
         "ai_used": ai_used,
         "risk_level": prediction["risk_level"],
+        "risk_level_ar": risk_label_ar(prediction["risk_level"]),
         "risk_percent": prediction["risk_percent"],
     }
 
@@ -1010,7 +1051,7 @@ def student_pdf_report(
     month = _validate_month(req.month)
     transport = _require_transport()
     try:
-        records = transport.read_records("", "Students")
+        records = transport.read_records("", "الطلاب")
     except GoogleSheetsError as exc:
         raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
     student = next(
@@ -1022,7 +1063,7 @@ def student_pdf_report(
             status_code=404,
             detail=f"Student {req.student_id} not found in Google Sheet.",
             error_code="STUDENT_NOT_FOUND",
-            message_ar=f"الطالب {req.student_id} غير موجود في جدول Google Sheets.",
+            message_ar=f"الطالب {req.student_id} غير موجود في جدول البيانات.",
         )
     if not can_access_student(principal, req.student_id, student):
         raise _forbidden("هذا الطالب خارج فصلك المسجل.")
@@ -1049,7 +1090,8 @@ def _run_pdf_batch(
         try:
             reports.append(_build_student_pdf(transport, student, month, horizon))
         except APIError as exc:
-            errors.append({"student_id": sid, "error": exc.detail})
+            errors.append({"student_id": sid, "error": exc.detail,
+                           "message_ar": exc.message_ar})
     return reports, errors
 
 
@@ -1064,7 +1106,7 @@ def student_pdf_batch(
     month = _validate_month(req.month)
     transport = _require_transport()
     try:
-        records = transport.read_records("", "Students")
+        records = transport.read_records("", "الطلاب")
     except GoogleSheetsError as exc:
         raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
     # Parent: only own student; teacher: only own class (see core/auth.py).
@@ -1121,7 +1163,7 @@ def class_summary(
     month = _validate_month(req.month)
     transport = _require_transport()
     try:
-        records = transport.read_records("", "Students")
+        records = transport.read_records("", "الطلاب")
     except GoogleSheetsError as exc:
         raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
     if req.class_name:
@@ -1142,7 +1184,7 @@ def class_summary(
         scored = score_dataframe(norm_df, model, active_info["features_used"])
     except ValueError as exc:
         raise APIError(422, f"Invalid student records: {exc}", "INVALID_STUDENT_PAYLOAD",
-                       "بيانات الطلاب في الشيت غير صالحة.") from exc
+                       "بيانات الطلاب في جدول البيانات غير صالحة.") from exc
     stats = {
         "month": month,
         "class_name": req.class_name or "الكل",
@@ -1171,7 +1213,7 @@ def class_summary_structured(
     decline: list[dict[str, Any]] = []
     try:
         transport = _require_transport()
-        records = transport.read_records("", "Students")
+        records = transport.read_records("", "الطلاب")
         if req.class_name:
             records = [r for r in records
                        if str(r.get("الفصل") or "").strip() == req.class_name.strip()]
@@ -1210,7 +1252,7 @@ def reports_data_quality(
     _require_roles(principal, ("admin", "counselor"))
     transport = _require_transport()
     try:
-        records = transport.read_records("", "Students")
+        records = transport.read_records("", "الطلاب")
     except GoogleSheetsError as exc:
         raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
     return data_quality_report(records[:1000])
@@ -1239,7 +1281,7 @@ def _create_followups(
             scored, model, active_info["features_used"], active_info["categorical_cols"])
     except ValueError as exc:
         raise APIError(422, f"Invalid student records: {exc}", "INVALID_STUDENT_PAYLOAD",
-                       "بيانات الطلاب في الشيت غير صالحة.") from exc
+                       "بيانات الطلاب في جدول البيانات غير صالحة.") from exc
     items: list[dict[str, Any]] = []
     for idx, (_, row) in enumerate(scored.iterrows()):
         if str(row["risk_level"]) != "High":
@@ -1273,7 +1315,7 @@ def followup_events(
     _require_roles(principal, ("admin", "counselor"))
     transport = _require_transport()
     try:
-        records = transport.read_records("", "Students")
+        records = transport.read_records("", "الطلاب")
     except GoogleSheetsError as exc:
         raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
     return _create_followups(transport, records, req.horizon, req.limit)
@@ -1333,16 +1375,15 @@ async def sheets_import(
                 status_code=422,
                 detail="Multipart request must include a 'file' field.",
                 error_code="MISSING_FALLBACK_FILE",
-                message_ar="يجب إرفاق ملف CSV أو Excel في حقل 'file'.",
+                message_ar="يجب إرفاق ملف CSV أو Excel.",
             )
         file_bytes = await upload.read(settings.MAX_BODY_BYTES + 1)
         if len(file_bytes) > settings.MAX_BODY_BYTES:
             raise APIError(413, 'Uploaded file too large.', 'PAYLOAD_TOO_LARGE',
                            'حجم الملف أكبر من الحد المسموح.')
-        horizon_raw = str(form.get("horizon", "early")).strip().lower()
-        horizon: HorizonType = "late" if horizon_raw == "late" else "early"
+        horizon: HorizonType = normalize_horizon(form.get("horizon", "early"))  # type: ignore[assignment]
         sheet_id = form.get("sheet_id")
-        worksheet_name = str(form.get("worksheet_name") or "Students")
+        worksheet_name = str(form.get("worksheet_name") or "الطلاب")
         try:
             return _scope_import_result(
                 service.import_students(
@@ -1359,7 +1400,7 @@ async def sheets_import(
                 status_code=400,
                 detail=str(exc),
                 error_code="INVALID_FALLBACK_FILE",
-                message_ar=f"تعذر قراءة ملف الاستيراد المحلي: {exc}",
+                message_ar="تعذر قراءة ملف الاستيراد المحلي؛ تأكد من صيغته.",
             ) from exc
 
     raw_body = await request.body()
@@ -1383,7 +1424,7 @@ async def sheets_import(
             status_code=422,
             detail=str(exc),
             error_code="VALIDATION_ERROR",
-            message_ar="معاملات استيراد Google Sheets غير صالحة.",
+            message_ar="معاملات استيراد جدول البيانات غير صالحة.",
         ) from exc
 
     try:
@@ -1430,7 +1471,7 @@ def sheets_export(
                     status_code=422,
                     detail=str(exc),
                     error_code="INVALID_EXPORT_STUDENTS",
-                    message_ar=f"بيانات الطلاب للتصدير غير صالحة: {exc}",
+                    message_ar="بيانات الطلاب للتصدير غير صالحة؛ راجع الحقول والقيم المسموحة.",
                 ) from exc
             scored_df = score_dataframe(norm_df, model, feature_cols)
     else:
@@ -1506,7 +1547,7 @@ def _require_auth_configured() -> str:
             status_code=503,
             detail="auth_not_configured: APP_SECRET is not set on the server.",
             error_code="AUTH_NOT_CONFIGURED",
-            message_ar="تسجيل الدخول غير مفعّل على الخادم بعد (APP_SECRET غير مضبوط).",
+            message_ar="تسجيل الدخول غير مفعّل على الخادم بعد.",
         )
     return secret
 
@@ -1578,6 +1619,7 @@ def auth_verify_code(req: AuthVerifyCodeRequest) -> dict[str, Any]:
         "expires_in": TOKEN_TTL_SECONDS,
         "email": email,
         "role": role,
+        "role_ar": ROLE_AR.get(role, role),
         "student_id": student_id,
         "class_name": class_name,
         "name": name,
@@ -1589,6 +1631,7 @@ def auth_me(principal: Principal = Depends(require_auth)) -> dict[str, Any]:
     return {
         "email": principal.email,
         "role": principal.role,
+        "role_ar": ROLE_AR.get(principal.role, principal.role),
         "student_id": principal.student_id,
         "class_name": principal.class_name,
         "name": principal.name,
@@ -1608,27 +1651,32 @@ def auth_me(principal: Principal = Depends(require_auth)) -> dict[str, Any]:
 )
 def verify_report(report_number: str) -> dict[str, Any]:
     """Public QR verification: validity/month/status only, never student data."""
-    number = report_number.strip()
-    match = re.fullmatch(r"RSA-(\d{4})(\d{2})-[A-Za-z0-9]+-\d{4}", number)
+    number = report_number.strip().upper()
+    match = re.fullmatch(r"(?:SND|RSA)-(\d{4})(\d{2})-[A-Za-z0-9]+-\d{4}", number)
     if not match:
         return {"valid": False, "report_number": number, "month": None,
-                "issued_at": None, "status": "not_found"}
+                "issued_at": None, "status": "غير موجود"}
     month = f"{match.group(1)}-{match.group(2)}"
     transport = _require_transport()
     try:
         data = transport.verify_report(number)
     except GoogleSheetsError as exc:
-        if "unauthorized" in exc.message.lower():
+        if "unauthorized" in exc.message.lower() or "غير مصرح" in exc.message or "توكن" in exc.message_ar:
             raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
         return {"valid": False, "report_number": number, "month": month,
-                "issued_at": None, "status": "not_found"}
+                "issued_at": None, "status": "غير موجود"}
     valid = data.get("valid") is True
+    raw_status = str(data.get("status") or "")
+    status = {
+        "issued": "أصلي", "original": "أصلي", "أصلي": "أصلي",
+        "not_found": "غير موجود", "غير موجود": "غير موجود",
+    }.get(raw_status, raw_status or ("أصلي" if valid else "غير موجود"))
     return {
         "valid": valid,
         "report_number": number,
         "month": str(data.get("month") or month) if valid else month,
         "issued_at": str(data["issued_at"]) if data.get("issued_at") else None,
-        "status": str(data.get("status") or ("issued" if valid else "not_found")),
+        "status": status,
     }
 
 
@@ -1647,7 +1695,7 @@ def monthly_run(
                        "وضع التجربة يتطلب بريدًا تجريبيًا واحدًا على الأقل.")
     transport = _require_transport()
     try:
-        records = transport.read_records("", "Students")
+        records = transport.read_records("", "الطلاب")
     except GoogleSheetsError as exc:
         raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
     total = len(records)
@@ -1675,7 +1723,8 @@ def monthly_run(
             summary["emails"] = {"error": exc.message, "message_ar": exc.message_ar}
     else:
         summary["emails"] = {"skipped": True,
-                             "reason": "not_first_chunk" if req.send_emails is None else "disabled"}
+                             "reason": "not_first_chunk" if req.send_emails is None else "disabled",
+                             "message_ar": "تم تخطي الإيميلات الشهرية في هذه الدفعة."}
     create_followups = (
         req.create_followups if req.create_followups is not None else req.offset == 0
     )
@@ -1686,7 +1735,8 @@ def monthly_run(
             summary["followups"] = {"error": exc.detail, "message_ar": exc.message_ar}
     else:
         summary["followups"] = {"skipped": True,
-                                "reason": "not_first_chunk" if req.create_followups is None else "disabled"}
+                                "reason": "not_first_chunk" if req.create_followups is None else "disabled",
+                                "message_ar": "تم تخطي أحداث المتابعة في هذه الدفعة."}
     return summary
 
 
@@ -1712,7 +1762,7 @@ def _cohort_snapshot(
         scored = score_dataframe(norm_df, model, active_info["features_used"])
     except ValueError as exc:
         raise APIError(422, f"Invalid student records: {exc}", "INVALID_STUDENT_PAYLOAD",
-                       "بيانات الطلاب في الشيت غير صالحة.") from exc
+                       "بيانات الطلاب في جدول البيانات غير صالحة.") from exc
     rows = scored.to_dict("records")
     # Decline needs raw G1/G2 (early horizon drops G2 from scoring input).
     risk_by_id = {str(r.get("student_id")): r for r in rows}
@@ -1774,13 +1824,13 @@ def _ask_fallback(question: str, snapshot: dict[str, Any]) -> dict[str, Any]:
                 f"{d['student_id']} (من {d['G1']} إلى {d['G2']}، تراجع {d['drop_points']})"
                 for d in decline[:10]
             )
-            answer = f"تراجع {len(decline)} طالبًا من G1 إلى G2. الأكبر تراجعًا: {listing}."
+            answer = f"تراجع {len(decline)} طالبًا من الفترة الأولى إلى الثانية. الأكبر تراجعًا: {listing}."
             evidence = [f"عدد المتراجعين: {len(decline)} من {stats['total_students']}"]
             actions = ["مقابلة الطلاب المتراجعين خلال 48 ساعة ومراجعة أسباب التراجع مع المعلم."]
         else:
-            answer = "لا يوجد تراجع مسجل من G1 إلى G2 في البيانات الحالية (أو درجات G2 غير متاحة بعد)."
+            answer = "لا يوجد تراجع مسجل من الفترة الأولى إلى الثانية في البيانات الحالية (أو درجات الفترة الثانية غير متاحة بعد)."
             evidence = [f"إجمالي الطلاب: {stats['total_students']}"]
-            actions = ["إدخال درجات G2 عند توفرها لإعادة فحص التراجع المبكر."]
+            actions = ["إدخال درجات الفترة الثانية عند توفرها لإعادة فحص التراجع المبكر."]
     elif any(k in q for k in ("غياب", "غائب", "حضور", "absence", "absent")):
         listing = "، ".join(
             f"{a['student_id']} ({a['absences']})" for a in absence[:5]
@@ -1821,7 +1871,7 @@ def _ask_fallback(question: str, snapshot: dict[str, Any]) -> dict[str, Any]:
             "اسأل عن التراجع أو أعلى خطورة أو الغياب أو العدد لتفاصيل أدق."
         )
         evidence = [
-            f"متوسط G1: {stats.get('avg_G1')}",
+            f"متوسط درجة الفترة الأولى: {stats.get('avg_G1')}",
             f"متوسط الغياب: {stats.get('avg_absences')}",
         ]
         actions = ["مراجعة الطلاب عاليي الخطورة والمتراجعين أسبوعيًا."]
@@ -1839,7 +1889,7 @@ def _ask_gemini(question: str, snapshot: dict[str, Any]) -> dict[str, Any] | Non
     from backend.core.pdf_reports import _call_gemini
 
     prompt = (
-        "أنت محلل بيانات تربوي لنظام نجاح الطلاب في مدارس الرياض. أجب عن سؤال "
+        "أنت محلل بيانات تربوي في نظام سند لنجاح الطلاب والإنذار المبكر. أجب عن سؤال "
         "المستخدم بالعربية اعتمادًا فقط على البيانات المجمعة التالية (معرفات "
         "طلاب فقط دون أسماء)، وأعد JSON صالحًا فقط بالمفاتيح: answer_ar (نص)، "
         "evidence (قائمة نصوص)، recommended_actions (قائمة)، confidence (نص). "
@@ -1878,7 +1928,7 @@ def reports_ask(
     _require_roles(principal, ("admin", "counselor", "teacher"))
     transport = _require_transport()
     try:
-        records = transport.read_records("", "Students")
+        records = transport.read_records("", "الطلاب")
     except GoogleSheetsError as exc:
         raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
     class_name = req.class_name

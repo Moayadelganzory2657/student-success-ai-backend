@@ -42,24 +42,35 @@ PII_KEYWORDS: tuple[str, ...] = (
     "passport",
 )
 
+# Displayed to end users in Arabic; the sheet/API accept the legacy
+# English values too and normalize them (backend/core/arabic.py).
 REVIEW_STATUS_OPTIONS: list[str] = [
-    "Pending Review",
-    "Approved",
-    "Modified",
-    "In Progress",
+    "بانتظار المراجعة",
+    "معتمدة",
+    "معدّلة",
+    "قيد التنفيذ",
 ]
 
 POC_DISCLAIMER_EN = (
     "Proof of Concept (PoC) Notice: Baseline analytics use the non-Saudi UCI Student Performance "
-    "dataset (n=1,044; Cortez & Silva, 2008) — NOT Riyadh Schools student records. "
+    "dataset (n=1,044; Cortez & Silva, 2008) — NOT real student records of any school. "
     "All outputs are non-deterministic probabilistic support signals requiring educator/counselor review."
 )
 
 POC_DISCLAIMER_AR = (
     "تنبيه إثبات المفهوم والخصوصية (PDPL): تعتمد بيانات الأساس المرجعية على مجموعة بيانات UCI "
-    "العالمية (n=1,044؛ Cortez & Silva, 2008) وليست بيانات طلابية فعلية لمدارس الرياض. "
+    "العالمية (n=1,044؛ Cortez & Silva, 2008) وليست بيانات طلابية فعلية لأي مدرسة. "
     "جميع التنبؤات مؤشرات احتمالية مساندة للقرار التربوي تخضع للمراجعة البشرية للمرشد والأخصائي ولا يُتخذ بها أي قرار إقصائي آلي."
 )
+
+# هوية «سند» (SANAD) — الاسم والشعار والألوان المعتمدة.
+BRAND_NAME = "سند"
+BRAND_NAME_LATIN = "SANAD"
+BRAND_TAGLINE = "سندٌ لكل طالب.. نحو النجاح"
+BRAND_COLORS = {
+    "navy": "#102B55", "blue": "#2867C7", "teal": "#18A6A0",
+    "violet": "#7860D8", "gold": "#F3B544", "cloud": "#F7F9FC",
+}
 
 DEFAULT_CORS_ORIGINS: list[str] = [
     "http://localhost:5173",
@@ -98,7 +109,7 @@ class Settings(BaseSettings):
         case_sensitive=False,
     )
 
-    APP_NAME: str = "Riyadh Schools AI Student Success & Early Intervention API"
+    APP_NAME: str = "سند — نظام نجاح الطلاب والإنذار المبكر"
     APP_VERSION: str = "2.1.0"
     # Security: set APP_ENV=production on the host to disable /docs and
     # restrict CORS; set APP_API_KEY to require X-API-Key on POST /api/v1/*.

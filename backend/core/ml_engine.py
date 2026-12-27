@@ -13,6 +13,14 @@ import joblib
 import numpy as np
 import pandas as pd
 
+from backend.core.arabic import (
+    canonicalize_record_keys,
+    category_value_label_ar,
+    normalize_category_value,
+    normalize_horizon,
+    risk_label_ar,
+    subject_label_ar,
+)
 from backend.core.config import (
     DATA_PATH,
     EARLY_MODEL_PATH,
@@ -66,8 +74,8 @@ FEATURE_LABELS_EN: dict[str, str] = {
 }
 
 FEATURE_LABELS_AR: dict[str, str] = {
-    "G1": "درجة الفترة الأولى (G1)",
-    "G2": "درجة الفترة الثانية (G2)",
+    "G1": "درجة الفترة الأولى",
+    "G2": "درجة الفترة الثانية",
     "absences": "عدد أيام الغياب",
     "failures": "مرات الرسوب السابق",
     "subject": "المادة الدراسية",
@@ -78,8 +86,8 @@ FEATURE_LABELS_AR: dict[str, str] = {
     "higher": "الطموح للتعليم العالي",
     "goout": "الخروج الاجتماعي مع الأقران",
     "freetime": "وقت الفراغ بعد المدرسة",
-    "Dalc": "عادات سلبية أيام الأسبوع (Dalc)",
-    "Walc": "عادات سلبية نهاية الأسبوع (Walc)",
+    "Dalc": "عادات سلبية أيام الأسبوع",
+    "Walc": "عادات سلبية نهاية الأسبوع",
     "health": "الحالة الصحية العامة",
     "Medu": "المستوى التعليمي للأم",
     "Fedu": "المستوى التعليمي للأب",
@@ -599,12 +607,13 @@ def load_models_and_metrics() -> tuple[Any, Any, dict[str, Any]]:
 
 
 def get_model_and_info(horizon: HorizonType = "early") -> tuple[Any, dict[str, Any], dict[str, Any]]:
+    horizon = normalize_horizon(horizon, default="")  # type: ignore[assignment]
     early_model, late_model, metrics = load_models_and_metrics()
     if horizon == "early":
         return early_model, metrics["early_prediction"], metrics
     if horizon == "late":
         return late_model, metrics["late_prediction"], metrics
-    raise ValueError(f"Unsupported horizon '{horizon}'. Expected 'early' or 'late'.")
+    raise ValueError("نوع التنبؤ غير صالح؛ المطلوب مبكر أو متأخر.")
 
 
 def get_template_bytes(horizon: HorizonType, fmt: Literal["csv", "xlsx"]) -> bytes:
@@ -635,11 +644,8 @@ def classify_risk(prob: float) -> Literal["Low", "Medium", "High"]:
 
 
 def risk_badge(level: str) -> str:
-    return {
-        "High": "🔴 High (مرتفع)",
-        "Medium": "🟡 Medium (متوسط)",
-        "Low": "🟢 Low (منخفض)",
-    }.get(level, level)
+    icon = {"High": "🔴", "Medium": "🟡", "Low": "🟢"}.get(level, "")
+    return f"{icon} {risk_label_ar(level)}".strip()
 
 
 def detect_csv_delimiter(text_sample: str) -> str:
@@ -659,19 +665,31 @@ def detect_csv_delimiter(text_sample: str) -> str:
     return ","
 
 
+def _canonicalize_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Rename Arabic display headers to machine fields (legacy English
+    headers pass through unchanged)."""
+    rename = {}
+    for col in df.columns:
+        machine = canonicalize_record_keys({str(col): None})
+        target = next(iter(machine))
+        if target != col and target not in df.columns:
+            rename[col] = target
+    return df.rename(columns=rename) if rename else df
+
+
 def parse_uploaded_file(file_bytes: bytes, filename: str) -> tuple[pd.DataFrame, str]:
     if not file_bytes:
-        raise ValueError("Uploaded file is empty.")
+        raise ValueError("الملف المرفوع فارغ.")
     lower_name = (filename or "").lower()
     if lower_name.endswith(".xlsx") or lower_name.endswith(".xls"):
         try:
             df = pd.read_excel(io.BytesIO(file_bytes))
-            return df, "excel"
+            return _canonicalize_columns(df), "excel"
         except Exception as exc:
-            raise ValueError(f"Unable to parse Excel file: {exc}") from exc
+            raise ValueError("تعذر قراءة ملف Excel المرفوع.") from exc
 
     if not (lower_name.endswith(".csv") or lower_name.endswith(".txt") or "." not in lower_name):
-        raise ValueError(f"Unsupported file format for '{filename}'. Expected .csv or .xlsx.")
+        raise ValueError("صيغة الملف غير مدعومة؛ المطلوب ملف CSV أو Excel.")
 
     decoded = None
     for enc in ("utf-8-sig", "utf-8", "cp1256", "latin-1"):
@@ -681,17 +699,17 @@ def parse_uploaded_file(file_bytes: bytes, filename: str) -> tuple[pd.DataFrame,
         except UnicodeDecodeError:
             continue
     if decoded is None:
-        raise ValueError("Unable to decode CSV file encoding.")
+        raise ValueError("تعذر قراءة ترميز ملف CSV المرفوع.")
 
     delim = detect_csv_delimiter(decoded)
     try:
         df = pd.read_csv(io.StringIO(decoded), sep=delim)
     except Exception as exc:
-        raise ValueError(f"Unable to parse CSV file: {exc}") from exc
+        raise ValueError("تعذر قراءة ملف CSV المرفوع.") from exc
     if len(df.columns) == 1 and ";" in str(df.columns[0]):
         delim = ";"
         df = pd.read_csv(io.StringIO(decoded), sep=delim)
-    return df, f"csv (sep='{delim}')"
+    return _canonicalize_columns(df), f"csv (sep='{delim}')"
 
 
 def detect_pii_columns(columns: list[str]) -> list[str]:
@@ -738,10 +756,10 @@ def validate_uploaded_df(
             out_of_range = int(((s_num < 0) | (s_num > 20)).sum())
             if non_numeric > 0:
                 range_issues.append(
-                    f"`{grade_col}` contains {non_numeric} non-numeric value(s) (will be coerced to NaN & imputed if activated)."
+                    f"عمود {FEATURE_LABELS_AR.get(grade_col, grade_col)} يحتوي {non_numeric} قيمة غير رقمية (ستُعالج كقيمة مفقودة)."
                 )
             if out_of_range > 0:
-                range_issues.append(f"`{grade_col}` has {out_of_range} value(s) outside 0–20.")
+                range_issues.append(f"عمود {FEATURE_LABELS_AR.get(grade_col, grade_col)} يحتوي {out_of_range} قيمة خارج النطاق 0–20.")
 
     if "absences" in cols:
         s_abs = pd.to_numeric(df["absences"], errors="coerce")
@@ -749,10 +767,10 @@ def validate_uploaded_df(
         neg_abs = int((s_abs < 0).sum())
         if non_numeric_abs > 0:
             range_issues.append(
-                f"`absences` contains {non_numeric_abs} non-numeric value(s) (will be coerced to NaN & imputed if activated)."
+                f"عمود عدد أيام الغياب يحتوي {non_numeric_abs} قيمة غير رقمية (ستُعالج كقيمة مفقودة)."
             )
         if neg_abs > 0:
-            range_issues.append(f"`absences` has {neg_abs} negative value(s) (< 0).")
+            range_issues.append(f"عمود عدد أيام الغياب يحتوي {neg_abs} قيمة سالبة.")
 
     other_numeric_checks = (
         "age", "Medu", "Fedu", "traveltime", "studytime",
@@ -764,14 +782,14 @@ def validate_uploaded_df(
             non_num_cnt = int((df[ncol].notna() & s_col.isna()).sum())
             if non_num_cnt > 0:
                 range_issues.append(
-                    f"`{ncol}` contains {non_num_cnt} non-numeric value(s) (will be coerced to NaN & imputed if activated)."
+                    f"عمود {FEATURE_LABELS_AR.get(ncol, ncol)} يحتوي {non_num_cnt} قيمة غير رقمية (ستُعالج كقيمة مفقودة)."
                 )
 
     if "age" in cols:
         s_age = pd.to_numeric(df["age"], errors="coerce")
         odd_age = int(((s_age < 5) | (s_age > 30)).sum())
         if odd_age > 0:
-            range_issues.append(f"`age` has {odd_age} value(s) outside typical school range (5–30).")
+            range_issues.append(f"عمود عمر الطالب يحتوي {odd_age} قيمة خارج النطاق المدرسي المعتاد (5–30).")
 
     return {
         "n_rows": len(df),
@@ -794,13 +812,18 @@ def _canonicalize_category(col: str, raw_val: Any, allowed: list[str]) -> str:
     lower_map = {opt.lower(): opt for opt in allowed}
     if text.lower() in lower_map:
         return lower_map[text.lower()]
+    arabic = normalize_category_value(col, text)
+    if arabic is not None and arabic in allowed:
+        return arabic
     if col == "subject":
-        if text.lower() in ("math", "mathematics", "الرياضيات", "رياضيات"):
+        if text.lower() in ("math", "mathematics"):
             return "Math"
-        if text.lower() in ("portuguese", "por", "البرتغالية", "اللغة"):
+        if text.lower() in ("portuguese", "por"):
             return "Portuguese"
+    allowed_ar = "، ".join(category_value_label_ar(col, opt) for opt in allowed)
     raise ValueError(
-        f"Invalid categorical value '{raw_val}' for '{col}'. Allowed values: {allowed}."
+        f"قيمة غير صالحة لحقل {FEATURE_LABELS_AR.get(col, col)}: '{raw_val}'. "
+        f"القيم المسموحة: {allowed_ar}."
     )
 
 
@@ -817,9 +840,11 @@ def normalize_student_payload(
       - Raises ValueError on out-of-range numeric bounds or invalid categories
     """
     if not isinstance(payload, dict):
-        raise ValueError("Student payload must be a JSON object.")
+        raise ValueError("بيانات الطالب يجب أن تكون كائن JSON.")
+    horizon = normalize_horizon(horizon, default="")  # type: ignore[assignment]
     if horizon not in ("early", "late"):
-        raise ValueError(f"Invalid horizon '{horizon}'. Expected 'early' or 'late'.")
+        raise ValueError("نوع التنبؤ غير صالح؛ المطلوب مبكر أو متأخر.")
+    payload = canonicalize_record_keys(payload)
 
     _, active_info, _ = get_model_and_info(horizon)
     feature_cols: list[str] = active_info["features_used"]
@@ -845,18 +870,19 @@ def normalize_student_payload(
 
         if meta["kind"] == "numeric":
             if isinstance(val, bool):
-                raise ValueError(f"Field '{col}' must be numeric, not boolean.")
+                raise ValueError(f"حقل {FEATURE_LABELS_AR.get(col, col)} يجب أن يكون رقميًا.")
             try:
                 num_val = float(val)
             except (TypeError, ValueError) as exc:
-                raise ValueError(f"Field '{col}' must be numeric (got '{val}').") from exc
+                raise ValueError(f"حقل {FEATURE_LABELS_AR.get(col, col)} يجب أن يكون رقميًا (القيمة: {val}).") from exc
             if np.isnan(num_val) or np.isinf(num_val):
-                raise ValueError(f"Field '{col}' cannot be NaN or infinite.")
+                raise ValueError(f"حقل {FEATURE_LABELS_AR.get(col, col)} لا يقبل قيمة مفقودة أو لا نهائية.")
             min_v = meta["min"]
             max_v = meta["max"]
             if num_val < min_v or num_val > max_v:
                 raise ValueError(
-                    f"Field '{col}' value {num_val:g} is out of allowed bounds [{min_v}, {max_v}]."
+                    f"قيمة حقل {FEATURE_LABELS_AR.get(col, col)} ({num_val:g}) "
+                    f"خارج النطاق المسموح [{min_v}، {max_v}]."
                 )
             normalized[col] = int(num_val) if float(num_val).is_integer() else float(num_val)
         else:
@@ -876,7 +902,7 @@ def normalize_batch_payload(
 ) -> pd.DataFrame:
     """Validate and normalize a non-empty list of student dicts into a clean DataFrame."""
     if not students:
-        raise ValueError("Batch 'students' list must contain at least one student record.")
+        raise ValueError("قائمة الطلاب يجب أن تحتوي على سجل طالب واحد على الأقل.")
     frames = []
     for idx, item in enumerate(students, start=1):
         frame = normalize_student_payload(item, horizon=horizon, default_prefix=f"{default_prefix}-{idx:03d}")
@@ -921,6 +947,10 @@ def prepare_model_dataframe(
     for col in cat_set:
         if col in sanitized.columns:
             sanitized[col] = sanitized[col].where(sanitized[col].isna(), sanitized[col].astype(str)).astype(object)
+            # Arabic display values (e.g. from the Arabic sheet) -> machine.
+            sanitized[col] = sanitized[col].map(
+                lambda v, c=col: normalize_category_value(c, v) or v
+            )
 
     return sanitized
 
@@ -928,7 +958,8 @@ def prepare_model_dataframe(
 def score_dataframe(df: pd.DataFrame, model: Any, feature_cols: list[str]) -> pd.DataFrame:
     missing = [c for c in feature_cols if c not in df.columns]
     if missing:
-        raise ValueError(f"Missing required model feature columns: {missing}")
+        raise ValueError("أعمدة مطلوبة مفقودة: " + "، ".join(
+            FEATURE_LABELS_AR.get(c, c) for c in missing))
     scored = prepare_model_dataframe(df, model, feature_cols)
     if "student_id" not in scored.columns:
         scored.insert(0, "student_id", [f"STU-{i:04d}" for i in range(1, len(scored) + 1)])
@@ -994,8 +1025,8 @@ def compute_local_attributions(
             "orig_features": list(feature_cols),
             "contrib_matrix": np.zeros((0, len(feature_cols))),
             "base_value": 0.0,
-            "unit_label": "Contribution",
-            "method_label": "None",
+            "unit_label": "المساهمة",
+            "method_label": "لا يوجد",
         }
 
     prep = model.named_steps["prep"]
@@ -1020,8 +1051,8 @@ def compute_local_attributions(
         coefs = np.asarray(clf.coef_[0], dtype=float)
         trans_contribs = X_trans * coefs[None, :]
         base_value = float(clf.intercept_[0])
-        unit_label = "Log-Odds Contribution (β·z)"
-        method_label = "Exact Logistic Regression Log-Odds Attribution (β·z)"
+        unit_label = "مساهمة في لوغاريتم الأرجحية (β·z)"
+        method_label = "إسناد دقيق للانحدار اللوجستي (β·z)"
     elif clf_name in ("RandomForestClassifier", "DecisionTreeClassifier", "ExtraTreesClassifier"):
         estimators = clf.estimators_ if hasattr(clf, "estimators_") else [clf]
         base_vals = []
@@ -1041,8 +1072,8 @@ def compute_local_attributions(
                     np.add.at(trans_contribs[i], t.feature[parents], node_p[children] - node_p[parents])
         trans_contribs /= max(len(estimators), 1)
         base_value = float(np.mean(base_vals)) if base_vals else 0.5
-        unit_label = "Probability Contribution (ΔP via Tree Path)"
-        method_label = f"Exact {clf_name} Decision-Path Attribution (Averaged over {len(estimators)} Trees)"
+        unit_label = "مساهمة في الاحتمال (ΔP عبر مسار الشجرة)"
+        method_label = f"إسناد دقيق عبر مسار القرار ({clf_name}) بمتوسط {len(estimators)} شجرة"
     else:
         baseline = np.median(X_trans, axis=0)
         base_probs = clf.predict_proba(X_trans)[:, 1]
@@ -1052,8 +1083,8 @@ def compute_local_attributions(
             X_pert[:, j] = baseline[j]
             pert_probs = clf.predict_proba(X_pert)[:, 1]
             trans_contribs[:, j] = base_probs - pert_probs
-        unit_label = "Probability Delta (ΔP)"
-        method_label = f"Model-Native Perturbation Attribution ({clf_name})"
+        unit_label = "تغيّر الاحتمال (ΔP)"
+        method_label = f"إسناد بالاضطراب داخل النموذج ({clf_name})"
 
     orig_contribs = np.zeros((n_rows, n_orig), dtype=float)
     for j, orig_f in enumerate(mapped_orig):
@@ -1082,19 +1113,19 @@ def format_top_drivers(
         val = contrib_vec[idx]
         if abs(val) < 1e-4:
             continue
-        raw_v = row.get(feat, "NA")
-        raw_str = "NaN" if pd.isna(raw_v) else str(raw_v)
+        raw_v = row.get(feat, None)
+        raw_str = "—" if raw_v is None or pd.isna(raw_v) else category_value_label_ar(feat, raw_v)
         sign_tag = "↑" if val > 0 else "↓"
-        parts.append(f"{feat}={raw_str} ({sign_tag}{val:+.2f})")
-    return " | ".join(parts) if parts else "Balanced profile"
+        parts.append(f"{FEATURE_LABELS_AR.get(feat, feat)}={raw_str} ({sign_tag}{val:+.2f})")
+    return " | ".join(parts) if parts else "ملف متوازن"
 
 
 def get_top_drivers_list(
     row: pd.Series,
     contrib_vec: np.ndarray,
     orig_features: list[str],
-    unit_label: str = "Contribution",
-    method_label: str = "Model Attribution",
+    unit_label: str = "المساهمة",
+    method_label: str = "إسناد النموذج",
     top_k: int = 5,
 ) -> list[dict[str, Any]]:
     """Return structured localized DriverAttribution objects for API & UI rendering."""
@@ -1109,7 +1140,7 @@ def get_top_drivers_list(
             continue
         raw_v = row.get(feat, None)
         if pd.isna(raw_v):
-            clean_raw: Any = "NaN"
+            clean_raw: Any = "—"
         elif isinstance(raw_v, (np.integer,)):
             clean_raw = int(raw_v)
         elif isinstance(raw_v, (np.floating,)):
@@ -1143,7 +1174,7 @@ def build_excel_report(
 ) -> bytes:
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-        export_df.to_excel(writer, sheet_name="Student_Risk_Scores", index=False)
+        export_df.to_excel(writer, sheet_name="درجات_خطورة_الطلاب", index=False)
 
         risk_sum = (
             scored_df["risk_level"]
@@ -1151,21 +1182,22 @@ def build_excel_report(
             .reindex(["High", "Medium", "Low"], fill_value=0)
             .reset_index()
         )
-        risk_sum.columns = ["Risk_Level", "Student_Count"]
+        risk_sum.columns = ["مستوى_الخطورة", "عدد_الطلاب"]
+        risk_sum["مستوى_الخطورة"] = risk_sum["مستوى_الخطورة"].map(risk_label_ar)
         total_n = max(len(scored_df), 1)
-        risk_sum["Share_Percent"] = (risk_sum["Student_Count"] / total_n * 100).round(2)
-        risk_sum.to_excel(writer, sheet_name="Risk_Summary", index=False)
+        risk_sum["النسبة_المئوية"] = (risk_sum["عدد_الطلاب"] / total_n * 100).round(2)
+        risk_sum.to_excel(writer, sheet_name="ملخص_الخطورة", index=False)
 
         metrics_tbl = (
             pd.DataFrame(active_info["metrics"])
             .T.reset_index()
-            .rename(columns={"index": "Model"})
+            .rename(columns={"index": "النموذج"})
         )
-        metrics_tbl["Scenario"] = active_info["scenario"]
-        metrics_tbl["Selected_Best_Model"] = active_info["best_model"]
-        metrics_tbl.to_excel(writer, sheet_name="Model_Metrics", index=False)
+        metrics_tbl["السيناريو"] = active_info["scenario"]
+        metrics_tbl["النموذج_المختار"] = active_info["best_model"]
+        metrics_tbl.to_excel(writer, sheet_name="مقاييس_النموذج", index=False)
 
-        recs_export_df.to_excel(writer, sheet_name="Recommendations", index=False)
+        recs_export_df.to_excel(writer, sheet_name="التوصيات", index=False)
     return buffer.getvalue()
 
 

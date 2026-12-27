@@ -10,6 +10,21 @@ STUDENT_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$"
 MONTH_PATTERN = r"^\d{4}-(0[1-9]|1[0-2])$"
 
 from backend.core.ai_reporter import AIConfig, AudienceType, HorizonType, LanguageType
+from backend.core.arabic import normalize_horizon
+
+
+class _HorizonInput(BaseModel):
+    """Accept horizon in Arabic (مبكر/متأخر) or English (early/late)."""
+
+    horizon: HorizonType = "early"
+
+    @field_validator("horizon", mode="before")
+    @classmethod
+    def _normalize_horizon(cls, value: object) -> object:
+        if isinstance(value, str):
+            normalized = normalize_horizon(value, default="")
+            return normalized or value
+        return value
 
 
 class ErrorResponse(BaseModel):
@@ -109,6 +124,7 @@ class StudentImprovementPlan(BaseModel):
     risk_probability: float
     risk_percent: float
     risk_level: Literal["Low", "Medium", "High"]
+    risk_level_ar: str = ""
     priority_tier_ar: str
     priority_tier_en: str
     executive_summary_ar: str
@@ -124,8 +140,7 @@ class StudentImprovementPlan(BaseModel):
     human_in_the_loop_notice_en: str
 
 
-class SinglePredictRequest(BaseModel):
-    horizon: HorizonType = "early"
+class SinglePredictRequest(_HorizonInput):
     student: dict[str, Any]
 
 
@@ -136,19 +151,20 @@ class SinglePredictionResponse(BaseModel):
     risk_probability: float
     risk_percent: float
     risk_level: Literal["Low", "Medium", "High"]
+    risk_level_ar: str = ""
     top_drivers: list[DriverAttribution]
     improvement_plan: StudentImprovementPlan
     recommendations: list[GroundedRecommendation]
 
 
-class BatchPredictRequest(BaseModel):
-    horizon: HorizonType = "early"
+class BatchPredictRequest(_HorizonInput):
     students: list[dict[str, Any]] = Field(default_factory=list, max_length=500)
 
 
 class ScoredStudentResult(BaseModel):
     student_id: str
     subject: str
+    subject_ar: str = ""
     G1: float | None = None
     G2: float | None = None
     absences: float | None = None
@@ -157,6 +173,7 @@ class ScoredStudentResult(BaseModel):
     risk_probability: float
     risk_percent: float
     risk_level: Literal["Low", "Medium", "High"]
+    risk_level_ar: str = ""
     top_risk_drivers: str
     top_drivers: list[DriverAttribution]
     suggested_next_step: str
@@ -185,10 +202,18 @@ class SampleStudentsResponse(BaseModel):
     students: list[ScoredStudentResult]
 
 
-class ReportRequestSchema(BaseModel):
+class ReportRequestSchema(_HorizonInput):
     audience: AudienceType = "management"
+
+    @field_validator("audience", mode="before")
+    @classmethod
+    def _normalize_audience(cls, value: object) -> object:
+        return {
+            "إدارة": "management", "الإدارة": "management",
+            "مرشد": "specialist", "أخصائي": "specialist",
+            "خطة طالب": "student_plan", "طالب": "student_plan",
+        }.get(value, value) if isinstance(value, str) else value
     language: LanguageType = "ar"
-    horizon: HorizonType = "early"
     student_ids: list[str] | None = Field(default=None, max_length=500)
     student_payload: dict[str, Any] | None = None
     students: list[dict[str, Any]] | None = None
@@ -216,11 +241,10 @@ class SheetsStatusResponse(BaseModel):
     message_en: str
 
 
-class SheetsImportRequest(BaseModel):
+class SheetsImportRequest(_HorizonInput):
     sheet_id: str | None = None
-    worksheet_name: str = "Students"
+    worksheet_name: str = "الطلاب"
     credentials_json: dict[str, Any] | str | None = None
-    horizon: HorizonType = "early"
     allow_fallback: bool = True
 
 
@@ -232,12 +256,11 @@ class SheetsImportResponse(BaseModel):
     records: list[dict[str, Any]]
 
 
-class SheetsExportRequest(BaseModel):
-    horizon: HorizonType = "early"
+class SheetsExportRequest(_HorizonInput):
     students: list[dict[str, Any]] | None = None
     student_ids: list[str] | None = None
     sheet_id: str | None = None
-    worksheet_name: str = "AI_Intervention_Sync"
+    worksheet_name: str = "نتائج_الذكاء_الاصطناعي"
     credentials_json: dict[str, Any] | str | None = None
     format: Literal["both", "csv", "xlsx"] = "both"
     allow_fallback: bool = True
@@ -253,10 +276,9 @@ class SheetsExportResponse(BaseModel):
     message_ar: str
 
 
-class StudentPdfReportRequest(BaseModel):
+class StudentPdfReportRequest(_HorizonInput):
     student_id: str = Field(pattern=STUDENT_ID_PATTERN)
     month: str | None = Field(default=None, pattern=MONTH_PATTERN)
-    horizon: HorizonType = "early"
 
 
 class StudentPdfReportResponse(BaseModel):
@@ -267,12 +289,12 @@ class StudentPdfReportResponse(BaseModel):
     months_included: list[str]
     ai_used: bool
     risk_level: str
+    risk_level_ar: str = ""
     risk_percent: float
 
 
-class StudentPdfBatchRequest(BaseModel):
+class StudentPdfBatchRequest(_HorizonInput):
     month: str | None = Field(default=None, pattern=MONTH_PATTERN)
-    horizon: HorizonType = "early"
     limit: int = Field(default=50, ge=1, le=50)
     offset: int = Field(default=0, ge=0)
 
@@ -302,19 +324,17 @@ class SendMonthlyEmailsRequest(BaseModel):
         return [e.strip().lower() for e in value]
 
 
-class ClassSummaryRequest(BaseModel):
+class ClassSummaryRequest(_HorizonInput):
     month: str | None = Field(default=None, pattern=MONTH_PATTERN)
-    horizon: HorizonType = "early"
     class_name: str | None = Field(default=None, max_length=64)
 
 
-class FollowupEventsRequest(BaseModel):
-    horizon: HorizonType = "early"
+class FollowupEventsRequest(_HorizonInput):
     limit: int = Field(default=25, ge=1, le=50)
 
 
-class DataQualityRequest(BaseModel):
-    horizon: HorizonType = "early"
+class DataQualityRequest(_HorizonInput):
+    pass
 
 
 # --- Magic-code auth / roles -----------------------------------------------
@@ -352,6 +372,7 @@ class AuthVerifyCodeResponse(BaseModel):
     expires_in: int
     email: str
     role: str
+    role_ar: str = ""
     student_id: str = ""
     class_name: str = ""
     name: str = ""
@@ -365,9 +386,8 @@ class VerifyReportResponse(BaseModel):
     status: str | None = None
 
 
-class MonthlyRunRequest(BaseModel):
+class MonthlyRunRequest(_HorizonInput):
     month: str | None = Field(default=None, pattern=MONTH_PATTERN)
-    horizon: HorizonType = "early"
     offset: int = Field(default=0, ge=0)
     limit: int = Field(default=50, ge=1, le=50)
     # None = auto: emails/follow-ups run only on the first chunk
@@ -388,9 +408,8 @@ class MonthlyRunRequest(BaseModel):
         return [e.strip().lower() for e in value]
 
 
-class AskRequest(BaseModel):
+class AskRequest(_HorizonInput):
     question: str = Field(min_length=1, max_length=1000)
-    horizon: HorizonType = "early"
     class_name: str | None = Field(default=None, max_length=64)
 
 

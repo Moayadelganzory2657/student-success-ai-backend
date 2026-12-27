@@ -7,7 +7,8 @@ real data is used so the feature never breaks.
 
 The PDF accumulates one section per month: cover page + one new page per
 monthly report, rendered with reportlab + arabic-reshaper + python-bidi and
-the bundled IBM Plex Sans Arabic fonts (OFL, see assets/fonts/OFL.txt).
+Tajawal/Cairo fonts fetched at Docker build (OFL), falling back to
+IBM Plex Sans Arabic.
 
 Meta contract (what backend/api/main.py passes per monthly section)
 --------------------------------------------------------------------
@@ -60,17 +61,50 @@ from typing import Any
 
 import httpx
 
+from backend.core.arabic import (
+    month_label_ar,
+    month_short_ar,
+    normalize_risk_level,
+    risk_label_ar,
+    subject_label_ar,
+)
 from backend.core.config import get_settings
 
 FONTS_DIR = Path(__file__).resolve().parents[1] / "assets" / "fonts"
+# هوية سند: Tajawal للعناوين/العريض وCairo للنصوص (تُجلب وقت بناء Docker،
+# انظر Dockerfile) مع رجوع آمن إلى IBM Plex Sans Arabic عند غيابها.
 FONT_REGULAR = FONTS_DIR / "IBMPlexSansArabic-Regular.ttf"
 FONT_BOLD = FONTS_DIR / "IBMPlexSansArabic-Bold.ttf"
+FONT_CAIRO = FONTS_DIR / "Cairo-Variable.ttf"
+FONT_TAJAWAL = FONTS_DIR / "Tajawal-Regular.ttf"
+FONT_TAJAWAL_BOLD = FONTS_DIR / "Tajawal-Bold.ttf"
 
-NAVY = "#091830"
-NAVY_2 = "#0f2547"
-TEAL = "#0d9488"
-TEAL_LIGHT = "#14b8a6"
-CANVAS = "#faf9f7"
+
+def _body_font_path() -> Path:
+    for candidate in (FONT_CAIRO, FONT_TAJAWAL, FONT_REGULAR):
+        if candidate.exists():
+            return candidate
+    return FONT_REGULAR
+
+
+def _bold_font_path() -> Path:
+    for candidate in (FONT_TAJAWAL_BOLD, FONT_BOLD):
+        if candidate.exists():
+            return candidate
+    return FONT_BOLD
+
+
+# ألوان هوية سند (SANAD)
+NAVY = "#102b55"
+NAVY_2 = "#16365f"
+BLUE = "#2867c7"
+TEAL = "#18a6a0"
+TEAL_LIGHT = "#2bbdb4"
+VIOLET = "#7860d8"
+GOLD = "#f3b544"
+CANVAS = "#f7f9fc"
+BRAND_NAME = "سند"
+BRAND_TAGLINE = "سندٌ لكل طالب.. نحو النجاح"
 RISK_COLORS = {"Low": "#16a34a", "Medium": "#d97706", "High": "#dc2626"}
 RISK_AR = {"Low": "منخفضة", "Medium": "متوسطة", "High": "عالية"}
 
@@ -238,8 +272,8 @@ def _gemini_prompt(
               "في ملخص الحالة ونقاط القوة، ووجّه خطة التدخل أساسًا للمادة الأضعف."
         )
     return (
-        "أنت أخصائي تربوي في مدارس الرياض تكتب تقرير متابعة شهري رسمي عن طالب "
-        f"لشهر {month}. اكتب بالعربية الفصحى المهنية، وبأسلوب داعم غير وصمي.\n"
+        "أنت أخصائي تربوي في نظام سند لنجاح الطلاب والإنذار المبكر تكتب تقرير متابعة شهري رسمي عن طالب "
+        f"لشهر {month_label_ar(month)}. اكتب بالعربية الفصحى المهنية، وبأسلوب داعم غير وصمي.\n"
         "قواعد صارمة:\n"
         "- استخدم فقط البيانات المعطاة أدناه؛ لا تخترع أي معلومة أو رقم أو حدث.\n"
         "- الطالب معروف بمعرّف مجهّل فقط؛ لا تذكر أي اسم.\n"
@@ -308,7 +342,7 @@ def _fallback_text(
               f"للدعم {summary['needs_support_subject']} "
               f"({_fmt_pct(summary['needs_support_percent'])})."
         )
-    level = str(prediction.get("risk_level", ""))
+    level = normalize_risk_level(prediction.get("risk_level", ""))
     percent = prediction.get("risk_percent")
     actions = plan.get("immediate_actions_48h") or []
     action_lines = "\n".join(
@@ -319,12 +353,12 @@ def _fallback_text(
         drivers = "، ".join(str(d.get("label_ar", d)) if isinstance(d, dict) else str(d) for d in drivers)
     return (
         f"## ملخص الحالة\n"
-        f"يتناول هذا التقرير حالة الطالب {facts.get('student_id')} في مادة {facts.get('subject', '—')} "
-        f"لشهر {month}. درجة خطورة التعثر التقديرية {percent}% (مستوى {RISK_AR.get(level, level)})."
+        f"يتناول هذا التقرير حالة الطالب {facts.get('student_id')} في مادة {subject_label_ar(facts.get('subject'))} "
+        f"لشهر {month_label_ar(month)}. درجة خطورة التعثر التقديرية {percent}% (مستوى {risk_label_ar(level)})."
         f"{subjects_line} "
         "هذا المؤشر أداة إنذار مبكر احتمالية مساندة للقرار التربوي وليس حكمًا نهائيًا على الطالب.\n"
         f"## تحليل عوامل الخطر\nأبرز العوامل المؤثرة في المؤشر: {drivers}. "
-        f"درجة الفترة الأولى G1 = {facts.get('G1', '—')}، وعدد مرات الغياب {facts.get('absences', '—')}، "
+        f"درجة الفترة الأولى = {facts.get('G1', '—')}، وعدد مرات الغياب {facts.get('absences', '—')}، "
         f"ومرات الرسوب السابقة {facts.get('failures', '—')}.\n"
         "## نقاط القوة\nيُبنى التدخل على متابعة نقاط التحسن في المؤشرات القابلة للقياس خلال الشهر، "
         "ومشاركة الطالب في تحديد أهداف أسبوعية واقعية.\n"
@@ -388,10 +422,14 @@ def ai_status() -> dict[str, Any]:
 # ------------------------------------------------------- identity / QR --
 
 def report_number(student_id: str, month: str) -> str:
-    """Unique, non-sequential report number, e.g. RSA-202612-STU1001-4821."""
+    """Unique, non-sequential report number, e.g. SND-202612-STU1001-4821.
+
+    New reports carry the سند (SND) prefix; verification also accepts the
+    legacy RSA prefix of reports issued before the rebrand (same suffix).
+    """
     digest = hashlib.sha256(f"{student_id}|{month}".encode()).hexdigest()
     suffix = int(digest[:8], 16) % 9000 + 1000
-    return f"RSA-{month.replace('-', '')}-{student_id.replace('-', '')}-{suffix}"
+    return f"SND-{month.replace('-', '')}-{student_id.replace('-', '')}-{suffix}"
 
 
 def _initials(name: str, student_id: str) -> str:
@@ -407,8 +445,8 @@ def make_avatar_png(name: str, student_id: str, size: int = 480) -> bytes:
     from PIL import Image, ImageDraw, ImageFont
 
     digest = hashlib.sha256(student_id.encode()).digest()
-    palettes = [((9, 24, 48), (13, 148, 136)), ((15, 37, 71), (99, 102, 241)),
-                ((9, 24, 48), (20, 184, 166)), ((21, 48, 91), (13, 148, 136))]
+    palettes = [((16, 43, 85), (24, 166, 160)), ((22, 54, 95), (120, 96, 216)),
+                ((16, 43, 85), (40, 103, 199)), ((29, 68, 115), (24, 166, 160))]
     top, bottom = palettes[digest[0] % len(palettes)]
     img = Image.new("RGB", (size, size), top)
     draw = ImageDraw.Draw(img, "RGBA")
@@ -429,7 +467,7 @@ def make_avatar_png(name: str, student_id: str, size: int = 480) -> bytes:
                   start=180, end=360, fill=(255, 255, 255, 235))
     initials = _initials(name, student_id)
     try:
-        font = ImageFont.truetype(str(FONT_BOLD), int(size * 0.17))
+        font = ImageFont.truetype(str(_bold_font_path()), int(size * 0.17))
     except Exception:
         font = ImageFont.load_default()
     bbox = draw.textbbox((0, 0), initials, font=font)
@@ -487,7 +525,7 @@ def make_qr_png(payload: str, size: int = 360) -> bytes:
     qr = qrcode.QRCode(border=1, box_size=10)
     qr.add_data(payload)
     qr.make(fit=True)
-    img = qr.make_image(fill_color="#091830", back_color="white").convert("RGB")
+    img = qr.make_image(fill_color=NAVY, back_color="white").convert("RGB")
     img = img.resize((size, size))
     buffer = io.BytesIO()
     img.save(buffer, format="PNG")
@@ -497,8 +535,8 @@ def make_qr_png(payload: str, size: int = 360) -> bytes:
 def generate_class_summary(stats: dict[str, Any], month: str) -> tuple[str, bool]:
     """Gemini executive class summary from aggregate stats only (no names)."""
     prompt = (
-        "أنت مستشار تربوي في مدارس الرياض. اكتب ملخصًا تنفيذيًا شهريًا موجزًا "
-        f"لشهر {month} بالعربية المهنية اعتمادًا فقط على الإحصاءات المجمعة التالية، "
+        "أنت مستشار تربوي في نظام سند لنجاح الطلاب والإنذار المبكر. اكتب ملخصًا تنفيذيًا شهريًا موجزًا "
+        f"لشهر {month_label_ar(month)} بالعربية المهنية اعتمادًا فقط على الإحصاءات المجمعة التالية، "
         "دون اختراع أرقام ودون أسماء. الأقسام: ## الصورة العامة، ## أبرز المخاطر، "
         "## توصيات الشهر القادم.\n" + json.dumps(stats, ensure_ascii=False)
     )
@@ -510,7 +548,7 @@ def generate_class_summary(stats: dict[str, Any], month: str) -> tuple[str, bool
     avg = stats.get("avg_risk_percent", 0)
     return (
         "## الصورة العامة\n"
-        f"شمل التقييم {total} طالبًا في شهر {month}، بمتوسط نسبة خطورة {avg}%.\n"
+        f"شمل التقييم {total} طالبًا في شهر {month_label_ar(month)}، بمتوسط نسبة خطورة {avg}%.\n"
         "## أبرز المخاطر\n"
         f"عدد الطلاب في مستوى الخطورة العالية {high} طالبًا ويحتاجون متابعة فردية.\n"
         "## توصيات الشهر القادم\n"
@@ -535,11 +573,11 @@ def _structured_fallback(stats: dict[str, Any], month: str) -> dict[str, Any]:
     avg = stats.get("avg_risk_percent", 0)
     return {
         "risk_summary": (
-            f"شمل تقييم شهر {month} عدد {total} طالبًا بمتوسط نسبة خطورة {avg}%، "
+            f"شمل تقييم شهر {month_label_ar(month)} عدد {total} طالبًا بمتوسط نسبة خطورة {avg}%، "
             f"منهم {high} بخطورة عالية و{medium} بخطورة متوسطة."
         ),
         "evidence": [
-            f"متوسط G1 = {stats.get('avg_G1', '—')}",
+            f"متوسط درجة الفترة الأولى = {stats.get('avg_G1', '—')}",
             f"متوسط الغياب = {stats.get('avg_absences', '—')}",
             f"خطورة عالية: {high} · متوسطة: {medium} · منخفضة: {stats.get('low_risk_count', 0)}",
         ],
@@ -549,7 +587,7 @@ def _structured_fallback(stats: dict[str, Any], month: str) -> dict[str, Any]:
         ],
         "improvement_goals": [
             "خفض عدد الطلاب عاليي الخطورة خلال 30 يومًا",
-            "رفع متوسط G1 عبر دعم موجّه في المادة الأضعف",
+            "رفع متوسط درجة الفترة الأولى عبر دعم موجّه في المادة الأضعف",
             "خفض متوسط الغياب بمتابعة أسرية أسبوعية",
         ],
         "recommended_actions": [
@@ -559,9 +597,9 @@ def _structured_fallback(stats: dict[str, Any], month: str) -> dict[str, Any]:
         ],
         "success_metrics": [
             "إعادة قياس نسبة الخطورة نهاية الشهر",
-            "مقارنة G2 بـG1 وعدد أيام الغياب",
+            "مقارنة درجة الفترة الثانية بالأولى وعدد أيام الغياب",
         ],
-        "missing_data": [] if stats.get("has_G2") else ["درجات G2 غير متاحة في الوضع المبكر"],
+        "missing_data": [] if stats.get("has_G2") else ["درجات الفترة الثانية غير متاحة في الوضع المبكر"],
         "confidence": "متوسطة — قالب احتياطي من إحصاءات مجمعة",
     }
 
@@ -576,8 +614,8 @@ def generate_structured_class_summary(
     state missing data, no final decision, human-approved recommendations.
     """
     prompt = (
-        "أنت محلل بيانات تربوي لنظام نجاح الطلاب في مدارس الرياض. "
-        f"حلّل إحصاءات شهر {month} المجمعة فقط وأعد JSON صالحًا فقط دون أي نص خارجه، "
+        "أنت محلل بيانات تربوي في نظام سند لنجاح الطلاب والإنذار المبكر. "
+        f"حلّل إحصاءات شهر {month_label_ar(month)} المجمعة فقط وأعد JSON صالحًا فقط دون أي نص خارجه، "
         "بالمفاتيح التالية بالضبط: risk_summary (نص)، evidence (قائمة نصوص)، "
         "areas_of_concern (قائمة)، improvement_goals (قائمة، 3 أهداف قابلة للقياس في 30 يومًا)، "
         "recommended_actions (قائمة)، success_metrics (قائمة)، missing_data (قائمة)، "
@@ -628,6 +666,12 @@ def early_decline_items(scored_rows: list[dict[str, Any]], limit: int = 25) -> l
 
 
 ESSENTIAL_FIELDS = ["student_id", "subject", "G1", "absences", "failures", "studytime"]
+_FIELD_LABELS_AR = {
+    "student_id": "معرّف الطالب", "subject": "المادة",
+    "G1": "درجة الفترة الأولى", "G2": "درجة الفترة الثانية",
+    "absences": "عدد أيام الغياب", "failures": "مرات الرسوب السابق",
+    "studytime": "ساعات المذاكرة الأسبوعية", "age": "عمر الطالب",
+}
 
 
 def data_quality_report(records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -642,7 +686,7 @@ def data_quality_report(records: list[dict[str, Any]]) -> dict[str, Any]:
             if record.get(field) in (None, ""):
                 counts["missing_fields"] += 1
                 issues.append({"student_id": sid, "issue": "missing_field",
-                               "detail_ar": f"الحقل {field} مفقود"})
+                               "detail_ar": f"حقل {_FIELD_LABELS_AR.get(field, field)} مفقود"})
         for field, lo, hi in (("G1", 0, 20), ("G2", 0, 20), ("absences", 0, 93),
                               ("failures", 0, 4), ("studytime", 1, 4), ("age", 5, 30)):
             value = record.get(field)
@@ -653,22 +697,22 @@ def data_quality_report(records: list[dict[str, Any]]) -> dict[str, Any]:
             except (TypeError, ValueError):
                 counts["invalid_values"] += 1
                 issues.append({"student_id": sid, "issue": "invalid_value",
-                               "detail_ar": f"قيمة {field} غير رقمية: {value}"})
+                               "detail_ar": f"قيمة {_FIELD_LABELS_AR.get(field, field)} غير رقمية: {value}"})
                 continue
             if number < lo or number > hi:
                 counts["invalid_values"] += 1
                 issues.append({"student_id": sid, "issue": "invalid_value",
-                               "detail_ar": f"قيمة {field}={number} خارج النطاق {lo}–{hi}"})
+                               "detail_ar": f"قيمة {_FIELD_LABELS_AR.get(field, field)}={number} خارج النطاق {lo}–{hi}"})
         if sid in seen:
             counts["duplicates"] += 1
             issues.append({"student_id": sid, "issue": "duplicate",
-                           "detail_ar": "معرّف طالب مكرر في الشيت"})
+                           "detail_ar": "معرّف طالب مكرر في جدول البيانات"})
             previous = seen[sid]
             for field in ("subject", "G1", "absences"):
                 if str(previous.get(field)) != str(record.get(field)):
                     counts["conflicts"] += 1
                     issues.append({"student_id": sid, "issue": "conflict",
-                                   "detail_ar": f"تعارض في {field} بين سجلين لنفس الطالب"})
+                                   "detail_ar": f"تعارض في {_FIELD_LABELS_AR.get(field, field)} بين سجلين لنفس الطالب"})
         else:
             seen[sid] = record
     total_issues = sum(counts.values())
@@ -698,14 +742,47 @@ def _shape(text: str) -> str:
     return get_display(arabic_reshaper.reshape(str(text)))
 
 
+def _pil_text(text: str) -> str:
+    """Arabic for PIL drawing: Pillow+raqm shapes text itself, so pass it
+    raw there; without raqm, pre-shape with reshaper/bidi."""
+    try:
+        from PIL import features
+
+        if features.check("raqm"):
+            return str(text)
+    except Exception:
+        pass
+    return _shape(text)
+
+
 def _register_fonts() -> tuple[str, str]:
+    """(body, bold) font names: Cairo body + Tajawal bold when the Docker
+    build fetched them, else Tajawal, else IBM Plex Sans Arabic. Each
+    candidate is tried in isolation so a missing/variable font file can
+    never break report rendering."""
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.ttfonts import TTFont
 
-    if "PlexArabic" not in pdfmetrics.getRegisteredFontNames():
-        pdfmetrics.registerFont(TTFont("PlexArabic", str(FONT_REGULAR)))
-        pdfmetrics.registerFont(TTFont("PlexArabic-Bold", str(FONT_BOLD)))
-    return "PlexArabic", "PlexArabic-Bold"
+    registered = pdfmetrics.getRegisteredFontNames()
+
+    def _try(name: str, path: Path) -> str | None:
+        if name in registered:
+            return name
+        if not path.exists():
+            return None
+        try:
+            pdfmetrics.registerFont(TTFont(name, str(path)))
+            return name
+        except Exception:
+            return None
+
+    body = (_try("Cairo", FONT_CAIRO) or _try("Tajawal", FONT_TAJAWAL)
+            or _try("PlexArabic", FONT_REGULAR))
+    bold = (_try("Tajawal-Bold", FONT_TAJAWAL_BOLD)
+            or _try("PlexArabic-Bold", FONT_BOLD))
+    if body is None or bold is None:  # fonts dir empty: last-resort builtin
+        return body or "Helvetica", bold or "Helvetica-Bold"
+    return body, bold
 
 
 def _parse_sections(text: str) -> list[tuple[str, list[str]]]:
@@ -728,28 +805,84 @@ def _parse_sections(text: str) -> list[tuple[str, list[str]]]:
 
 
 
-def _graduation_cap_png(size: int = 240) -> bytes:
-    """Teal square with simple graduation-cap glyph (proposal cover)."""
+def _sanad_logo_png(size: int = 480) -> bytes:
+    """سند logo mark drawn with PIL (same geometry as frontend logo.svg):
+    open book cradled by a gold supporting arc, violet beam, gold star,
+    on a navy rounded square. No external image dependency."""
+    import math
+
     from PIL import Image, ImageDraw
 
-    img = Image.new("RGB", (size, size), (13, 148, 136))
-    draw = ImageDraw.Draw(img, "RGBA")
-    for y in range(size):
-        ratio = y / size
-        draw.line([(0, y), (size, y)], fill=(
-            int(13 + (20 - 13) * ratio), int(148 + (184 - 148) * ratio),
-            int(136 + (166 - 136) * ratio)))
-    cx, cy = size / 2, size * 0.42
-    # cap board (diamond) + head band + tassel
-    draw.polygon([(cx, cy - size * 0.20), (cx + size * 0.36, cy),
-                  (cx, cy + size * 0.20), (cx - size * 0.36, cy)],
-                 fill=(255, 255, 255, 255))
-    draw.pieslice([cx - size * 0.20, cy + size * 0.02, cx + size * 0.20, cy + size * 0.34],
-                  start=0, end=180, fill=(9, 24, 48, 255))
-    draw.line([(cx + size * 0.36, cy), (cx + size * 0.36, cy + size * 0.26)],
-              fill=(255, 255, 255, 255), width=max(4, size // 40))
-    draw.ellipse([cx + size * 0.33, cy + size * 0.24, cx + size * 0.39, cy + size * 0.32],
-                 fill=(255, 255, 255, 255))
+    navy, navy2 = (16, 43, 85), (22, 54, 95)
+    blue, teal, violet, gold = (40, 103, 199), (24, 166, 160), (120, 96, 216), (243, 181, 68)
+    S = 1024
+    k = S / 512
+
+    def P(x, y):
+        return (x * k, y * k)
+
+    def bez(p0, p1, p2, p3, n=40):
+        pts = []
+        for i in range(n + 1):
+            t, u = i / n, 1 - i / n
+            pts.append((u**3 * p0[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t**3 * p3[0],
+                        u**3 * p0[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t**3 * p3[1]))
+        return pts
+
+    def quad(p0, p1, p2, n=60):
+        pts = []
+        for i in range(n + 1):
+            t, u = i / n, 1 - i / n
+            pts.append((u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0],
+                        u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1]))
+        return pts
+
+    img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    grad = Image.new("RGBA", (S, S))
+    gd = ImageDraw.Draw(grad)
+    for y in range(S):
+        r = y / S
+        gd.line([(0, y), (S, y)],
+                fill=tuple(int(navy2[i] + (navy[i] - navy2[i]) * r) for i in range(3)) + (255,))
+    mask = Image.new("L", (S, S), 0)
+    ImageDraw.Draw(mask).rounded_rectangle(
+        [16 * k, 16 * k, 496 * k, 496 * k], radius=112 * k, fill=255)
+    img.paste(grad, (0, 0), mask)
+
+    mark = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    m = ImageDraw.Draw(mark, "RGBA")
+    m.ellipse([252 * k, -52 * k, 564 * k, 260 * k], fill=violet + (51,))
+    m.ellipse([-54 * k, 300 * k, 222 * k, 576 * k], fill=teal + (46,))
+    m.polygon([P(256, 198), P(194, 322), P(318, 322)], fill=violet + (115,))
+    left = (bez(P(256, 300), P(212, 270), P(162, 262), P(112, 276)) + [P(112, 392)]
+            + bez(P(112, 392), P(162, 378), P(212, 386), P(256, 416)))
+    right = (bez(P(256, 300), P(300, 270), P(350, 262), P(400, 276)) + [P(400, 392)]
+             + bez(P(400, 392), P(350, 378), P(300, 386), P(256, 416)))
+    m.polygon(left, fill=(255, 255, 255, 255))
+    m.polygon(right, fill=(215, 230, 248, 255))
+    m.line([P(256, 300), P(256, 416)], fill=navy + (255,), width=int(10 * k))
+    for pts in [((142, 312), (178, 302), (210, 306), (236, 320)),
+                ((276, 320), (302, 306), (334, 302), (370, 312))]:
+        m.line(bez(*[P(*pt) for pt in pts]), fill=teal + (255,),
+               width=int(13 * k), joint="curve")
+    for pts in [((142, 344), (178, 334), (210, 338), (236, 352)),
+                ((276, 352), (302, 338), (334, 334), (370, 344))]:
+        m.line(bez(*[P(*pt) for pt in pts]), fill=blue + (166,),
+               width=int(13 * k), joint="curve")
+    m.line(quad(P(92, 418), P(256, 502), P(420, 418)), fill=gold + (255,),
+           width=int(30 * k), joint="curve")
+    for cx, cy in [(92, 418), (420, 418)]:
+        m.ellipse([(cx - 15) * k, (cy - 15) * k, (cx + 15) * k, (cy + 15) * k],
+                  fill=gold + (255,))
+    star = []
+    for i in range(10):
+        rad = 64 if i % 2 == 0 else 26
+        ang = -math.pi / 2 + i * math.pi / 5
+        star.append(P(256 + rad * math.cos(ang), 148 + rad * math.sin(ang)))
+    m.polygon(star, fill=gold + (255,))
+
+    img.paste(Image.alpha_composite(img, mark), (0, 0), mask)
+    img = img.resize((size, size), Image.LANCZOS)
     buffer = io.BytesIO()
     img.save(buffer, format="PNG")
     return buffer.getvalue()
@@ -791,8 +924,8 @@ def _progress_chart_png(sections: list[dict[str, Any]], width: int = 1200, heigh
     pad_l, pad_r, pad_t, pad_b = 70, 90, 40, 60
     plot_w, plot_h = width - pad_l - pad_r, height - pad_t - pad_b
     try:
-        font = ImageFont.truetype(str(FONT_REGULAR), 26)
-        font_b = ImageFont.truetype(str(FONT_BOLD), 28)
+        font = ImageFont.truetype(str(_body_font_path()), 26)
+        font_b = ImageFont.truetype(str(_bold_font_path()), 28)
     except Exception:
         font = font_b = ImageFont.load_default()
     for v in (0, 25, 50, 75, 100):
@@ -805,21 +938,24 @@ def _progress_chart_png(sections: list[dict[str, Any]], width: int = 1200, heigh
         y = pad_t + plot_h - value / 100 * plot_h
         return x, y
 
-    for series_idx, color in ((1, (13, 148, 136)), (2, (220, 38, 38))):
+    for series_idx, color in ((1, (24, 166, 160)), (2, (220, 38, 38))):
         pts = [coords(i, p[series_idx]) for i, p in enumerate(points)]
         draw.line(pts, fill=color, width=6, joint="curve")
         for (x, y), p in zip(pts, points):
-            draw.ellipse([x - 10, y - 10, x + 10, y + 10], fill=(9, 24, 48),
+            draw.ellipse([x - 10, y - 10, x + 10, y + 10], fill=(16, 43, 85),
                          outline=(255, 255, 255), width=3)
             label = f"{p[series_idx]:.0f}%"
-            draw.text((x - 26, y - 46), label, font=font_b, fill=(9, 24, 48))
+            draw.text((x - 26, y - 46), label, font=font_b, fill=(16, 43, 85))
     for i, p in enumerate(points):
         x, _ = coords(i, 0)
-        draw.text((x - 42, height - 48), p[0], font=font, fill=(100, 116, 139))
-    draw.rectangle([pad_l, 6, pad_l + 26, 22], fill=(13, 148, 136))
-    draw.text((pad_l + 36, 2), "avg %", font=font, fill=(23, 32, 51))
-    draw.rectangle([pad_l + 190, 6, pad_l + 216, 22], fill=(220, 38, 38))
-    draw.text((pad_l + 226, 2), "risk %", font=font, fill=(23, 32, 51))
+        label = _pil_text(month_short_ar(p[0]))
+        bbox = draw.textbbox((0, 0), label, font=font)
+        draw.text((x - (bbox[2] - bbox[0]) / 2, height - 48), label,
+                  font=font, fill=(100, 116, 139))
+    draw.rectangle([pad_l, 6, pad_l + 26, 22], fill=(24, 166, 160))
+    draw.text((pad_l + 36, 2), _pil_text("المعدل العام"), font=font, fill=(23, 32, 51))
+    draw.rectangle([pad_l + 230, 6, pad_l + 256, 22], fill=(220, 38, 38))
+    draw.text((pad_l + 266, 2), _pil_text("نسبة الخطورة"), font=font, fill=(23, 32, 51))
     buffer = io.BytesIO()
     img.save(buffer, format="PNG")
     return buffer.getvalue()
@@ -874,7 +1010,7 @@ def render_student_pdf(
         canvas.setFont(font, 8)
         canvas.drawCentredString(
             A4[0] / 2, 8 * mm,
-            _shape(f"مدارس الرياض — نظام نجاح الطلاب | تقرير سري | {latest_report_no} | {generated}"),
+            _shape(f"سند — نظام نجاح الطلاب والإنذار المبكر | تقرير سري | {latest_report_no} | {generated}"),
         )
         canvas.setFont(font, 8)
         canvas.drawCentredString(A4[0] / 2, 3.8 * mm, _shape(f"صفحة {doc.page}"))
@@ -883,7 +1019,7 @@ def render_student_pdf(
     title_style = ParagraphStyle("title", fontName=font_bold, fontSize=24, leading=32,
                                  textColor=colors.white, alignment=TA_CENTER)
     subtitle_style = ParagraphStyle("subtitle", fontName=font, fontSize=13, leading=19,
-                                    textColor=colors.HexColor("#c7f0e8"), alignment=TA_CENTER)
+                                    textColor=colors.HexColor("#c9edea"), alignment=TA_CENTER)
     h1 = ParagraphStyle("h1", fontName=font_bold, fontSize=17, leading=24,
                         textColor=colors.HexColor(NAVY), alignment=TA_RIGHT, spaceAfter=4)
     h2 = ParagraphStyle("h2", fontName=font_bold, fontSize=13, leading=19,
@@ -898,13 +1034,13 @@ def render_student_pdf(
 
     story: list[Any] = []
 
-    # Cover per proposal: navy banner, school/system top-right, teal
-    # graduation-cap square top-left, big white title, month/semester line,
+    # Cover: navy banner, سند brand top-right, سند logo top-left,
+    # big white title, month/semester line,
     # student photo bottom-right, name/grade/unique number, white QR square
     # bottom-left + report number, teal bottom line, confidential strip.
-    cap_png = _graduation_cap_png()
+    cap_png = _sanad_logo_png()
     banner_top = Table(
-        [[Paragraph(_shape("مدارس الرياض — نظام نجاح الطلاب بالذكاء الاصطناعي"),
+        [[Paragraph(_shape("سند — نظام نجاح الطلاب والإنذار المبكر بالذكاء الاصطناعي"),
                     ParagraphStyle("bannerTop", fontName=font_bold, fontSize=13, leading=18,
                                    textColor=colors.white, alignment=TA_RIGHT)),
           RLImage(io.BytesIO(cap_png), width=18 * mm, height=18 * mm)]],
@@ -920,7 +1056,7 @@ def render_student_pdf(
     ]))
     banner_title = Table(
         [[Paragraph(_shape("تقرير شهري عن أداء الطالب وتقدمه"), title_style)],
-         [Paragraph(_shape(f"شهر {latest_month} | الفصل الدراسي الأول"), subtitle_style)]],
+         [Paragraph(_shape(f"شهر {month_label_ar(latest_month)} | الفصل الدراسي الأول"), subtitle_style)]],
         colWidths=[170 * mm],
     )
     banner_title.setStyle(TableStyle([
@@ -973,10 +1109,10 @@ def render_student_pdf(
              Paragraph(_shape("رقم التقرير"), cell_bold),
              Paragraph(_shape("تاريخ الإنشاء"), cell_bold)]]
     for s in sections:
-        level = str(s.get("risk_level", ""))
+        level = normalize_risk_level(s.get("risk_level", ""))
         rows.append([
-            Paragraph(_shape(str(s.get("month", ""))), cell),
-            Paragraph(_shape(RISK_AR.get(level, level)), cell),
+            Paragraph(_shape(month_label_ar(s.get("month", ""))), cell),
+            Paragraph(_shape(risk_label_ar(level)), cell),
             Paragraph(_shape(f"{s.get('risk_percent', '—')}%"), cell),
             Paragraph(_shape(report_number(student_id, str(s.get("month", "")))), cell),
             Paragraph(_shape(str(s.get("generated_at", ""))[:10]), cell),
@@ -997,12 +1133,12 @@ def render_student_pdf(
     # Monthly pages
     for section_index, s in enumerate(sections):
         story.append(PageBreak())
-        level = str(s.get("risk_level", ""))
+        level = normalize_risk_level(s.get("risk_level", ""))
         month_no = report_number(student_id, str(s.get("month", "")))
         band = Table(
             [[RLImage(io.BytesIO(photo_png), width=16 * mm, height=16 * mm),
               Paragraph(_shape(
-                  f"تقرير شهر {s.get('month', '')} — "
+                  f"تقرير شهر {month_label_ar(s.get('month', ''))} — "
                   f"{student_name + ' (' + student_id + ')' if student_name else 'الطالب ' + student_id}"
                   f"{' | الفصل ' + class_name if class_name else ''} | {month_no}"),
                         ParagraphStyle("band", fontName=font_bold, fontSize=14, leading=20,
@@ -1022,15 +1158,15 @@ def render_student_pdf(
         subjects = normalize_subjects(meta.get("subjects"))
         summary = subjects_summary(subjects)
         subject_label = (
-            "، ".join(x["subject"] for x in subjects) if subjects
-            else str(meta.get("subject", "—"))
+            "، ".join(subject_label_ar(x["subject"]) for x in subjects) if subjects
+            else subject_label_ar(meta.get("subject"))
         )
         meta_rows = [
             [Paragraph(_shape("المواد" if len(subjects) > 1 else "المادة"), cell_bold),
              Paragraph(_shape(subject_label), cell),
              Paragraph(_shape("مستوى الخطورة"), cell_bold),
-             Paragraph(_shape(f"{RISK_AR.get(level, level)} ({s.get('risk_percent', '—')}%)"), cell)],
-            [Paragraph(_shape("درجة الفترة الأولى G1"), cell_bold),
+             Paragraph(_shape(f"{risk_label_ar(level)} ({s.get('risk_percent', '—')}%)"), cell)],
+            [Paragraph(_shape("درجة الفترة الأولى"), cell_bold),
              Paragraph(_shape(str(meta.get("G1", "—"))), cell),
              Paragraph(_shape("الغياب"), cell_bold),
              Paragraph(_shape(str(meta.get("absences", "—"))), cell)],
@@ -1038,7 +1174,7 @@ def render_student_pdf(
              Paragraph(_shape(str(meta.get("failures", "—"))), cell),
              Paragraph(_shape("تاريخ الإنشاء"), cell_bold),
              Paragraph(_shape(str(s.get("generated_at", ""))[:10]), cell)],
-            [Paragraph(_shape("درجة الفترة الثانية G2"), cell_bold),
+            [Paragraph(_shape("درجة الفترة الثانية"), cell_bold),
              Paragraph(_shape(str(meta.get("G2", "—"))), cell),
              Paragraph(_shape("رقم التقرير"), cell_bold),
              Paragraph(_shape(month_no), cell)],
@@ -1091,15 +1227,15 @@ def render_student_pdf(
         tiles = Table(
             [[_tile(_fmt_pct(avg_raw), "المعدل العام"),
               _tile(improvement, "التحسّن الشهري")],
-             [_tile(f"{s.get('risk_percent', '—')}%", f"مؤشر الخطورة ({RISK_AR.get(level, level)})"),
+             [_tile(f"{s.get('risk_percent', '—')}%", f"مؤشر الخطورة ({risk_label_ar(level)})"),
               _tile(goals, "أهداف خطة التحسين (تقديري)")]],
             colWidths=[85 * mm, 85 * mm],
         )
         tiles.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (0, 0), colors.HexColor("#eaf1fb")),
-            ("BACKGROUND", (1, 0), (1, 0), colors.HexColor("#e6f7f1")),
-            ("BACKGROUND", (0, 1), (0, 1), colors.HexColor("#fdf3e0")),
-            ("BACKGROUND", (1, 1), (1, 1), colors.HexColor("#eef0fe")),
+            ("BACKGROUND", (0, 0), (0, 0), colors.HexColor("#e3edfa")),
+            ("BACKGROUND", (1, 0), (1, 0), colors.HexColor("#e0f4f3")),
+            ("BACKGROUND", (0, 1), (0, 1), colors.HexColor("#fdf0d7")),
+            ("BACKGROUND", (1, 1), (1, 1), colors.HexColor("#ece8fb")),
             ("ROUNDEDCORNERS", [6, 6, 6, 6]),
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
             ("TOPPADDING", (0, 0), (-1, -1), 8),
@@ -1125,8 +1261,8 @@ def render_student_pdf(
                 insight_table = Table(
                     [[Paragraph(_shape(insight), body)]], colWidths=[170 * mm])
                 insight_table.setStyle(TableStyle([
-                    ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#e6f7f1")),
-                    ("BOX", (0, 0), (-1, -1), 0.7, colors.HexColor("#a7e8cf")),
+                    ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#e0f4f3")),
+                    ("BOX", (0, 0), (-1, -1), 0.7, colors.HexColor("#9adcd8")),
                     ("TOPPADDING", (0, 0), (-1, -1), 8),
                     ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
                     ("RIGHTPADDING", (0, 0), (-1, -1), 12),
@@ -1151,7 +1287,7 @@ def render_student_pdf(
             ]]
             for x in subjects:
                 subject_rows.append([
-                    Paragraph(_shape(x["subject"]), cell),
+                    Paragraph(_shape(subject_label_ar(x["subject"])), cell),
                     Paragraph(_shape(_fmt_pct(x["grade_percent"])), cell),
                     Paragraph(_shape(_fmt_pct(x["prev_grade_percent"])), cell),
                     Paragraph(_shape(_delta_text(x["delta_percent"])), cell),
@@ -1163,13 +1299,13 @@ def render_student_pdf(
             )
             heading = "الأداء في المواد" if len(subjects) > 1 else "الأداء في المادة"
             verdict = (
-                f"أقوى مادة: {summary['strongest_subject']} "
+                f"أقوى مادة: {subject_label_ar(summary['strongest_subject'])} "
                 f"({_fmt_pct(summary['strongest_percent'])}) · المادة الأكثر احتياجًا "
-                f"للدعم: {summary['needs_support_subject']} "
+                f"للدعم: {subject_label_ar(summary['needs_support_subject'])} "
                 f"({_fmt_pct(summary['needs_support_percent'])})"
             )
         else:
-            subject = str(meta.get("subject") or "—")
+            subject = subject_label_ar(meta.get("subject"))
             subject_rows = [
                 [Paragraph(_shape("المادة"), cell_bold),
                  Paragraph(_shape("الشهر الحالي"), cell_bold),
@@ -1209,7 +1345,7 @@ def render_student_pdf(
     doc = SimpleDocTemplate(
         buffer, pagesize=A4,
         rightMargin=20 * mm, leftMargin=20 * mm, topMargin=16 * mm, bottomMargin=20 * mm,
-        title=f"Student report {student_id}", author="Riyadh Schools — Student Success AI",
+        title=f"سند — تقرير الطالب {student_id}", author="سند — نظام نجاح الطلاب والإنذار المبكر",
     )
     doc.build(story, onFirstPage=footer, onLaterPages=footer)
     return buffer.getvalue()

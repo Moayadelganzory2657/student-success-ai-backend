@@ -10,6 +10,7 @@ import httpx
 import pandas as pd
 from pydantic import BaseModel, Field
 
+from backend.core.arabic import category_value_label_ar, risk_label_ar, subject_label_ar
 from backend.core.config import (
     DEFAULT_PROVIDER_MODELS,
     POC_DISCLAIMER_AR,
@@ -273,19 +274,19 @@ def _build_outbound_prompt(req: ReportGenerationRequest, context: dict[str, Any]
         )
 
     audience_label = {
-        "management": "School Executive Management (إدارة مدارس الرياض)",
+        "management": "School Executive Management (إدارة نظام سند)",
         "specialist": "Social Worker & Behavioral Psychologist Specialist (الأخصائي الاجتماعي والمرشد النفسي)",
         "student_plan": "Direct Actionable Student Improvement Plan (خطة تحسين الطالب المباشرة)",
     }[req.audience]
 
     lang_instruction = (
-        "Write primarily in clear, formal Arabic suitable for Saudi school leadership and specialists."
+        "Write primarily in clear, formal Arabic suitable for school leadership and specialists."
         if req.language == "ar"
         else "Write in bilingual Arabic + English (Arabic primary with concise English technical subtitles)."
     )
 
     system_prompt = (
-        "You are an educational AI & school social work specialist assistant for Riyadh Schools. "
+        "You are an educational AI & school social work specialist assistant for SANAD (سند), a student-success and early-warning system. "
         f"{lang_instruction} "
         "CRITICAL GOVERNANCE RULES: "
         "1) Explicitly note the PoC UCI dataset disclaimer and PDPL privacy compliance. "
@@ -430,7 +431,7 @@ def _build_local_fallback_sections(
 ) -> dict[str, str]:
     """Generate deterministic, grounded Arabic/bilingual report sections without external API keys."""
     bilingual = req.language == "bilingual"
-    horizon_ar = "التنبؤ المبكر (G1 فقط — دون تسريب G2/G3)" if req.horizon == "early" else "التنبؤ المتأخر (G1 + G2 — دون G3)"
+    horizon_ar = "التنبؤ المبكر (درجة الفترة الأولى فقط)" if req.horizon == "early" else "التنبؤ المتأخر (درجتا الفترتين الأولى والثانية)"
     m = context["model_metrics"]
     kpis = context["cohort_kpis"]
     plans: list[dict[str, Any]] = context["student_plans"]
@@ -438,13 +439,13 @@ def _build_local_fallback_sections(
     local_notes: dict[str, str] = context.get("local_counselor_notes", {})
 
     audience_titles = {
-        "management": "التقرير التنفيذي لإدارة مدارس الرياض" + (" | Executive Management Report" if bilingual else ""),
+        "management": "التقرير التنفيذي لإدارة نظام سند" + (" | Executive Management Report" if bilingual else ""),
         "specialist": "التقرير التخصصي للمرشد والأخصائي الاجتماعي والنفسي" + (" | Specialist Psychosocial Report" if bilingual else ""),
         "student_plan": "تقرير خطة التحسين الفردية المباشرة للطالب" + (" | Direct Student Improvement Plan" if bilingual else ""),
     }
 
     sec_governance = (
-        f"### 1. إشعار الحوكمة والخصوصية (PDPL & PoC)\n"
+        f"### 1. إشعار الحوكمة والخصوصية وحماية البيانات الشخصية\n"
         f"- {POC_DISCLAIMER_AR}\n"
         + (f"- {POC_DISCLAIMER_EN}\n" if bilingual else "")
         + f"- نمط التنبؤ المفعّل: **{horizon_ar}** | النموذج المعتمد: **{context['model_name']}**."
@@ -457,16 +458,16 @@ def _build_local_fallback_sections(
         f"خطورة متوسطة (35%–64.9%) = **{kpis.get('medium_risk_count', 0)}** ({kpis.get('medium_risk_pct', 0)}%) | "
         f"خطورة منخفضة (<35%) = **{kpis.get('low_risk_count', 0)}** ({kpis.get('low_risk_pct', 0)}%).\n"
         f"- **موثوقية النموذج ({context['model_name']}):** "
-        f"Test Recall = **{m['test_recall'] * 100:.1f}%** | "
-        f"Test F1 = **{m['test_f1'] * 100:.1f}%** | "
-        f"Test ROC-AUC = **{m['test_roc_auc']:.3f}** | "
-        f"CV Selection Score = **{m['cv_selection_score']:.4f}**."
+        f"الاستدعاء في الاختبار = **{m['test_recall'] * 100:.1f}%** | "
+        f"مقياس F1 = **{m['test_f1'] * 100:.1f}%** | "
+        f"مساحة منحنى ROC = **{m['test_roc_auc']:.3f}** | "
+        f"درجة اختيار التحقق المتقاطع = **{m['cv_selection_score']:.4f}**."
     )
 
     driver_lines = []
     for snap in snaps:
         d_txt = "، ".join(
-            f"{d['label_ar']} ({d['raw_value']} -> {d['contribution']:+.3f})"
+            f"{d['label_ar']} ({category_value_label_ar(d.get('feature', ''), d['raw_value'])} ← {d['contribution']:+.3f})"
             for d in snap["top_drivers"][:3]
         )
         note_line = (
@@ -475,7 +476,7 @@ def _build_local_fallback_sections(
             else ""
         )
         driver_lines.append(
-            f"- **{snap['student_id']}** ({snap['subject']} | خطورة: **{snap['risk_percent']:.1f}% — {snap['risk_level']}**): {d_txt}{note_line}"
+            f"- **{snap['student_id']}** ({subject_label_ar(snap['subject'])} | خطورة: **{snap['risk_percent']:.1f}% — {risk_label_ar(snap['risk_level'])}**): {d_txt}{note_line}"
         )
     sec_drivers = "### 3. تحليل دوافع الخطورة والتفسير المحلي\n" + (
         "\n".join(driver_lines) if driver_lines else "- تم تلخيص مؤشرات الفوج الكلية دون تحديد طلاب فرديين."
@@ -503,11 +504,11 @@ def _build_local_fallback_sections(
     ]
     sec_grounded = (
         "### 4. استراتيجية التدخل المؤصلة في الخدمة الاجتماعية وعلم النفس السلوكي\n"
-        "#### أ) تدخلات الخدمة الاجتماعية (Social Work)\n"
-        + ("\n".join(sw_items) if sw_items else "- متابعة وقائية أسرية-مدرسية وفق منظور الشخص في البيئة (PIE).")
-        + "\n\n#### ب) تدخلات علم النفس السلوكي والتربوي (Behavioral Psychology)\n"
-        + ("\n".join(bp_items) if bp_items else "- تعزيز التعلّم المنظّم ذاتياً ونظام الدعم متعدد المستويات (PBIS/MTSS).")
-        + "\n\n#### ج) المراجع العلمية المحققة (R2 Verified Citations)\n"
+        "#### أ) تدخلات الخدمة الاجتماعية\n"
+        + ("\n".join(sw_items) if sw_items else "- متابعة وقائية أسرية-مدرسية وفق منظور الشخص في البيئة.")
+        + "#### ب) تدخلات علم النفس السلوكي والتربوي\n"
+        + ("\n".join(bp_items) if bp_items else "- تعزيز التعلّم المنظّم ذاتياً ونظام الدعم متعدد المستويات.")
+        + "\n\n#### ج) المراجع العلمية المحققة\n"
         + ("\n".join(cit_lines) if cit_lines else "- يرجى مراجعة سجل المصادر العلمية الموثقة.")
     )
 
@@ -522,7 +523,7 @@ def _build_local_fallback_sections(
             for w in plan["weekly_milestones"]
         )
         kpis_txt = "\n".join(
-            f"  - {k['metric_ar']}: الحالي `{k['baseline']}` -> المستهدف `{k['target']}`"
+            f"  - {k['metric_ar']}: الحالي `{k['baseline']}` ← المستهدف `{k['target']}`"
             for k in plan["measurable_kpis"]
         )
         plan_blocks.append(
@@ -539,11 +540,11 @@ def _build_local_fallback_sections(
     ca = context["course_alignment"]
     sec_course = (
         f"### 6. الربط بمحتوى المقرر الأكاديمي ({ca.get('course_name', '')} — {ca.get('instructor', '')})\n"
-        "- **دورة الذكاء الاصطناعي الوكيلي التعلّمي (Learning Agentic AI):** "
-        "1) الإدراك والذاكرة المحدودة (`lect_2`, `lect_3`) -> "
-        "2) وحدة التخطيط والمنفعة بعتبات 0.35/0.65 (`lect_4`, الميد ترم Q7) -> "
-        "3) وحدة التنفيذ والتقارير والمزامنة (`lect_4`, `lect_2` SaaS/PaaS) -> "
-        "4) وحدة التعلّم والتأمل والرقابة البشرية HITL (`lect_3` مقارنة ذكاء الإنسان والآلة، `lect_4` Reflective Agents)."
+        "- **دورة الذكاء الاصطناعي الوكيلي التعلّمي:** "
+        "1) الإدراك والذاكرة المحدودة ← "
+        "2) وحدة التخطيط والمنفعة بعتبات 0.35/0.65 ← "
+        "3) وحدة التنفيذ والتقارير والمزامنة ← "
+        "4) وحدة التعلّم والتأمل والرقابة البشرية."
     )
 
     return {
@@ -590,7 +591,7 @@ def generate_report(req: ReportGenerationRequest) -> dict[str, Any]:
             "generation_mode": "local_fallback",
             "provider_used": "local_fallback",
             "model_used": DEFAULT_PROVIDER_MODELS["local_fallback"],
-            "fallback_reason": "Local deterministic grounded mode selected.",
+            "fallback_reason": "تم اختيار وضع التقرير المحلي المؤصل.",
             "pdpl_sanitized": True,
             "report_markdown": local_markdown,
             "sections": sections,
@@ -603,7 +604,7 @@ def generate_report(req: ReportGenerationRequest) -> dict[str, Any]:
                 "generation_mode": "local_fallback",
                 "provider_used": "local_fallback",
                 "model_used": DEFAULT_PROVIDER_MODELS["local_fallback"],
-                "fallback_reason": f"No API key provided for '{provider}'; switched cleanly to local fallback.",
+                "fallback_reason": "لا يوجد مفتاح وصول للمزود المختار؛ تم التبديل إلى التقرير المحلي.",
                 "pdpl_sanitized": True,
                 "report_markdown": local_markdown,
                 "sections": sections,
@@ -641,7 +642,7 @@ def generate_report(req: ReportGenerationRequest) -> dict[str, Any]:
                 "generation_mode": "local_fallback",
                 "provider_used": "local_fallback",
                 "model_used": DEFAULT_PROVIDER_MODELS["local_fallback"],
-                "fallback_reason": f"Upstream '{provider}' failed ({exc.message}); switched to local fallback.",
+                "fallback_reason": "تعذر الوصول إلى مزود الذكاء الاصطناعي؛ تم التبديل إلى التقرير المحلي.",
                 "pdpl_sanitized": True,
                 "report_markdown": local_markdown,
                 "sections": sections,
@@ -654,7 +655,7 @@ def generate_report(req: ReportGenerationRequest) -> dict[str, Any]:
                 "generation_mode": "local_fallback",
                 "provider_used": "local_fallback",
                 "model_used": DEFAULT_PROVIDER_MODELS["local_fallback"],
-                "fallback_reason": f"Upstream '{provider}' network/runtime error ({exc}); switched to local fallback.",
+                "fallback_reason": "حدث خطأ في الاتصال بمزود الذكاء الاصطناعي؛ تم التبديل إلى التقرير المحلي.",
                 "pdpl_sanitized": True,
                 "report_markdown": local_markdown,
                 "sections": sections,
