@@ -443,6 +443,19 @@ class ResearchExportRequest(BaseModel):
     pseudonymize: bool = True
 
 
+class PublicationExportRequest(BaseModel):
+    # Empty/omitted = fetch current cohort from the sheet when available;
+    # otherwise the workbook carries reference metrics only, labelled.
+    students: list[dict[str, Any]] | None = Field(default=None, max_length=2000)
+
+
+class AbstractRequest(BaseModel):
+    students: list[dict[str, Any]] | None = Field(default=None, max_length=2000)
+    # Optional Gemini polish of the template abstract; numbers must
+    # survive verbatim or the template text is returned unchanged.
+    polish: bool = False
+
+
 class SubjectGradeRequest(BaseModel):
     student_id: str = Field(pattern=STUDENT_ID_PATTERN)
     month: str = Field(pattern=MONTH_PATTERN)

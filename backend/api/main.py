@@ -21,7 +21,7 @@ from fastapi import (
 )
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from backend.api.schemas import (
     AskRequest,
@@ -30,11 +30,13 @@ from backend.api.schemas import (
     AuthVerifyCodeRequest,
     AuthVerifyCodeResponse,
     BatchPredictionResponse,
+    AbstractRequest,
     ExplainRequest,
     FairnessRequest,
     InterventionCreateRequest,
     InterventionImpactRequest,
     MonthlyRunRequest,
+    PublicationExportRequest,
     ResearchExportRequest,
     SubjectGradeRequest,
     VerifyReportResponse,
@@ -110,9 +112,12 @@ from backend.core.academic_analytics import (
     explain_student,
     fairness_audit,
     intervention_impact,
+    model_drift,
     model_evaluation,
     research_export,
 )
+from backend.core.publication import publication_export, research_abstract
+from backend.core.user_manual import render_user_manual_pdf
 from backend.core.audit import audit_log
 from backend.core.security import SecurityMiddleware
 from backend.core.interventions import (
@@ -2176,7 +2181,8 @@ def get_model_evaluation(
     principal: Principal = Depends(require_auth),
 ) -> dict[str, Any]:
     """LR vs RF per horizon on the UCI reference data (stratified split,
-    seed 42, cached). Staff only; parent/unknown roles are forbidden."""
+    seed 42, cached), extended with 5-fold CV + bootstrap CIs, baselines
+    and a threshold sweep. Staff only; parent/unknown roles forbidden."""
     _require_staff(principal)
     return model_evaluation()
 
@@ -2280,6 +2286,138 @@ def post_research_export(
         details=(
             f"صفوف {result['rows']}، أعمدة {result['column_count']}، "
             f"تعمية المعرّفات: {'نعم' if req.pseudonymize else 'لا'}"
+        ),
+        transport=transport,
+    )
+    return result
+
+
+@router.get("/model/drift", tags=["Academic Quality"])
+def get_model_drift(
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """PSI drift of the current sheet cohort (get_students) vs the UCI
+    reference. Staff only; teachers are scoped to their class. When the
+    webhook/cohort is unavailable the response is an honest unavailable
+    state (available=false + message_ar), never invented numbers."""
+    _require_staff(principal)
+    transport = AppsScriptTransport.from_settings()
+    if transport is None:
+        return model_drift(None)
+    try:
+        records = transport.read_records("", "الطلاب")
+    except GoogleSheetsError:
+        return model_drift(None)
+    if principal.role == "teacher" and principal.class_name:
+        records = [r for r in records if record_class_name(r) == principal.class_name]
+    return model_drift(records)
+
+
+def _export_cohort(
+    principal: Principal, students: list[dict[str, Any]] | None
+) -> tuple[list[dict[str, Any]] | None, Any]:
+    """Cohort for publication/abstract: explicit students win, else the
+    sheet cohort via get_students; unavailable webhook/cohort -> None
+    (reference-only export, honestly labelled). Teachers: own class."""
+    transport = AppsScriptTransport.from_settings()
+    if students:
+        records: list[dict[str, Any]] | None = list(students)
+    elif transport is None:
+        records = None
+    else:
+        try:
+            records = transport.read_records("", "الطلاب") or None
+        except GoogleSheetsError:
+            records = None
+    if records and principal.role == "teacher" and principal.class_name:
+        records = [r for r in records if record_class_name(r) == principal.class_name]
+    return records, transport
+
+
+@router.get("/docs/user-manual.pdf", tags=["Docs"])
+def get_user_manual_pdf(
+    principal: Principal = Depends(require_auth),
+) -> Response:
+    """دليل مستخدم سند PDF (cover + contents + role/topic sections).
+    Staff only; parent/unknown roles are forbidden. Audit-logged."""
+    _require_staff(principal)
+    pdf_bytes = render_user_manual_pdf()
+    audit_log(
+        principal=principal, action="تنزيل دليل المستخدم",
+        target="دليل-مستخدم-سند.pdf",
+        details=f"حجم الملف {len(pdf_bytes)} بايت",
+        transport=AppsScriptTransport.from_settings(),
+    )
+    from urllib.parse import quote
+
+    filename = "دليل-مستخدم-سند.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": (
+                f"attachment; filename=\"sanad-user-manual.pdf\"; "
+                f"filename*=UTF-8''{quote(filename)}"
+            )
+        },
+    )
+
+
+@router.post("/export/publication", tags=["Academic Quality"])
+def post_publication_export(
+    req: PublicationExportRequest | None = None,
+    principal: Principal = Depends(require_auth),
+) -> Response:
+    """Arabic publication workbook (ملخص_الفوج، توزيع_الخطورة،
+    مقاييس_النموذج، العدالة، تحليل_العتبة، ملاحظات_منهجية) as an .xlsx
+    download (CSV-zip fallback). Staff only; parent forbidden. Cohort
+    numbers only when a real cohort is supplied/fetched. Audit-logged."""
+    _require_staff(principal)
+    records, transport = _export_cohort(principal, req.students if req else None)
+    file_bytes, filename, media_type = publication_export(records)
+    audit_log(
+        principal=principal, action="تصدير للنشر",
+        target=filename,
+        details=(
+            f"سجلات فوج {len(records) if records else 0}، "
+            f"حجم الملف {len(file_bytes)} بايت"
+        ),
+        transport=transport,
+    )
+    from urllib.parse import quote
+
+    ascii_name = "sanad-publication-export" + (
+        ".zip" if filename.endswith(".zip") else ".xlsx"
+    )
+    return Response(
+        content=file_bytes,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": (
+                f"attachment; filename=\"{ascii_name}\"; "
+                f"filename*=UTF-8''{quote(filename)}"
+            )
+        },
+    )
+
+
+@router.post("/export/abstract", tags=["Academic Quality"])
+def post_research_abstract(
+    req: AbstractRequest | None = None,
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Template-based Arabic/English research abstract + keywords from
+    real system numbers (cohort counts only when a real cohort is
+    supplied/fetched). Staff only; parent forbidden. Audit-logged."""
+    _require_staff(principal)
+    records, transport = _export_cohort(principal, req.students if req else None)
+    result = research_abstract(records, polish=bool(req and req.polish))
+    audit_log(
+        principal=principal, action="إنشاء ملخص بحثي",
+        target="abstract",
+        details=(
+            f"سجلات فوج {len(records) if records else 0}، "
+            f"تحسين ذكاء اصطناعي: {'نعم' if result['ai_polished'] else 'لا'}"
         ),
         transport=transport,
     )

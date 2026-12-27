@@ -1,10 +1,13 @@
 """Academic-quality analytics for سند (SANAD).
 
 Implements the computation behind:
-  1. Model evaluation on the UCI reference data (stratified split, seed 42)
+  1. Model evaluation on the UCI reference data (stratified split, seed 42),
+     extended with stratified 5-fold cross-validation + bootstrap CIs,
+     simple-rule baselines and a decision-threshold sweep
   2. Per-student explanation (exact model-native attributions, top 8)
   3. Fairness audit across demographic categories
   4. Intervention impact between two monthly report snapshots
+  5. Cohort drift (PSI) of the current sheet cohort vs the UCI reference
   7. Anonymized research export (whitelist columns + data dictionary)
 
 Honesty rules: the UCI data is reference data, not real school records;
@@ -51,6 +54,19 @@ from backend.core.ml_engine import (
 EVAL_SEED = 42
 EVAL_TEST_SIZE = 0.2
 EVAL_THRESHOLD = 0.5
+CV_FOLDS = 5
+BOOTSTRAP_RESAMPLES = 500
+# metrics_summary.json best_model spellings -> evaluation model keys.
+_BEST_MODEL_KEYS = {
+    "Logistic Regression": "logistic_regression",
+    "Random Forest": "random_forest",
+}
+DRIFT_FEATURES = (
+    "absences", "G1", "G2", "studytime", "failures", "age", "goout", "health",
+)
+DRIFT_MONITOR_PSI = 0.1
+DRIFT_ALERT_PSI = 0.25
+DRIFT_SMALL_N = 100
 FAIRNESS_ATTRIBUTES = ("sex", "address", "famsize", "Pstatus", "guardian")
 FAIRNESS_DISPARITY_FLAG = 1.25
 FAIRNESS_SMALL_N = 30
@@ -124,37 +140,336 @@ def _calibration_bins(y_true: np.ndarray, probs: np.ndarray) -> list[dict[str, A
     return bins
 
 
-def _evaluate_model(y_true: np.ndarray, probs: np.ndarray, label_ar: str) -> dict[str, Any]:
+def _metric_values(
+    y_true: np.ndarray, probs: np.ndarray, y_pred: np.ndarray | None = None
+) -> dict[str, float]:
     from sklearn.metrics import (
         accuracy_score,
-        confusion_matrix,
         f1_score,
         precision_score,
         recall_score,
         roc_auc_score,
     )
 
-    y_pred = (probs >= EVAL_THRESHOLD).astype(int)
-    tn, fp, fn, tp = (int(v) for v in confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel())
+    if y_pred is None:
+        y_pred = (probs >= EVAL_THRESHOLD).astype(int)
     return {
+        "accuracy": float(accuracy_score(y_true, y_pred)),
+        "precision": float(precision_score(y_true, y_pred, zero_division=0)),
+        "recall": float(recall_score(y_true, y_pred, zero_division=0)),
+        "f1": float(f1_score(y_true, y_pred, zero_division=0)),
+        "roc_auc": float(roc_auc_score(y_true, probs)),
+    }
+
+
+def _evaluate_model(
+    y_true: np.ndarray,
+    probs: np.ndarray,
+    label_ar: str,
+    y_pred: np.ndarray | None = None,
+    include_calibration: bool = True,
+) -> dict[str, Any]:
+    from sklearn.metrics import confusion_matrix
+
+    if y_pred is None:
+        y_pred = (probs >= EVAL_THRESHOLD).astype(int)
+    tn, fp, fn, tp = (int(v) for v in confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel())
+    result: dict[str, Any] = {
         "label_ar": label_ar,
-        "accuracy": _round(accuracy_score(y_true, y_pred)),
-        "precision": _round(precision_score(y_true, y_pred, zero_division=0)),
-        "recall": _round(recall_score(y_true, y_pred, zero_division=0)),
-        "f1": _round(f1_score(y_true, y_pred, zero_division=0)),
-        "roc_auc": _round(roc_auc_score(y_true, probs)),
+        **{key: _round(value) for key, value in _metric_values(y_true, probs, y_pred).items()},
         "confusion_matrix": {"tp": tp, "fp": fp, "tn": tn, "fn": fn},
-        "calibration": _calibration_bins(y_true, probs),
+    }
+    if include_calibration:
+        result["calibration"] = _calibration_bins(y_true, probs)
+    return result
+
+
+def _classifiers() -> dict[str, tuple[str, Any]]:
+    """Fresh (unfitted) classifiers, identical hyper-parameters to the
+    published training run; a new instance per fit so CV folds and the
+    held-out split never share fitted state."""
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.linear_model import LogisticRegression
+
+    return {
+        "logistic_regression": (
+            "الانحدار اللوجستي",
+            LogisticRegression(
+                max_iter=1000, class_weight="balanced", random_state=EVAL_SEED
+            ),
+        ),
+        "random_forest": (
+            "الغابة العشوائية",
+            RandomForestClassifier(
+                n_estimators=200,
+                max_depth=8,
+                class_weight="balanced",
+                random_state=EVAL_SEED,
+            ),
+        ),
+    }
+
+
+def _bootstrap_ci(y_true: np.ndarray, probs: np.ndarray) -> dict[str, Any]:
+    """Seeded percentile bootstrap (500 resamples with replacement of the
+    out-of-fold (label, probability) pairs) for ROC-AUC and F1 at the
+    evaluation threshold. Resamples missing a class are skipped."""
+    from sklearn.metrics import f1_score, roc_auc_score
+
+    rng = np.random.default_rng(EVAL_SEED)
+    n = len(y_true)
+    aucs: list[float] = []
+    f1s: list[float] = []
+    for _ in range(BOOTSTRAP_RESAMPLES):
+        idx = rng.integers(0, n, size=n)
+        y_sample = y_true[idx]
+        if len(np.unique(y_sample)) < 2:
+            continue
+        p_sample = probs[idx]
+        aucs.append(float(roc_auc_score(y_sample, p_sample)))
+        f1s.append(
+            float(f1_score(y_sample, (p_sample >= EVAL_THRESHOLD).astype(int),
+                           zero_division=0))
+        )
+
+    def _ci(values: list[float]) -> dict[str, Any]:
+        low, high = np.percentile(values, [2.5, 97.5]) if values else (0.0, 0.0)
+        return {
+            "low": _round(float(low)),
+            "high": _round(float(high)),
+            "level": 0.95,
+            "resamples": len(values),
+        }
+
+    return {"roc_auc": _ci(aucs), "f1": _ci(f1s)}
+
+
+def _cross_validation(
+    df: pd.DataFrame, y: np.ndarray, info: dict[str, Any]
+) -> dict[str, Any]:
+    """Stratified 5-fold CV (seed 42) over the full UCI reference set for
+    both models of one horizon, plus bootstrap CIs on the pooled
+    out-of-fold predictions."""
+    from sklearn.model_selection import StratifiedKFold
+
+    feature_cols: list[str] = info["features_used"]
+    numeric_cols: list[str] = info["numeric_cols"]
+    categorical_cols: list[str] = info["categorical_cols"]
+    X = df[feature_cols]
+    splitter = StratifiedKFold(
+        n_splits=CV_FOLDS, shuffle=True, random_state=EVAL_SEED
+    )
+    folds = list(splitter.split(X, y))
+
+    models: dict[str, Any] = {}
+    for key, (label_ar, _clf) in _classifiers().items():
+        fold_metrics: dict[str, list[float]] = {
+            name: [] for name in ("accuracy", "precision", "recall", "f1", "roc_auc")
+        }
+        oof_probs = np.zeros(len(df), dtype=float)
+        for train_idx, fold_idx in folds:
+            _label, clf = _classifiers()[key]
+            pipeline = _build_pipeline(numeric_cols, categorical_cols, clf)
+            pipeline.fit(X.iloc[train_idx], y[train_idx])
+            probs = pipeline.predict_proba(X.iloc[fold_idx])[:, 1]
+            oof_probs[fold_idx] = probs
+            for name, value in _metric_values(y[fold_idx], probs).items():
+                fold_metrics[name].append(value)
+        models[key] = {
+            "label_ar": label_ar,
+            "n": int(len(df)),
+            "metrics": {
+                name: {
+                    "mean": _round(float(np.mean(values))),
+                    "std": _round(float(np.std(values, ddof=1))),
+                    "fold_values": [_round(v) for v in values],
+                }
+                for name, values in fold_metrics.items()
+            },
+            "bootstrap_ci": _bootstrap_ci(y, oof_probs),
+        }
+    return {"models": models}
+
+
+def _baseline_scores(
+    df: pd.DataFrame, idx_train: np.ndarray, y_train: np.ndarray
+) -> dict[str, dict[str, Any]]:
+    """Simple-rule baselines: (score for ROC-AUC, hard prediction, labels).
+    Rules are fixed a priori, never tuned on the test split."""
+    prevalence = float(y_train.mean())
+    majority = int(prevalence >= 0.5)
+    absences = pd.to_numeric(df["absences"], errors="coerce").fillna(0).to_numpy(dtype=float)
+    g1 = pd.to_numeric(df["G1"], errors="coerce").fillna(10).to_numpy(dtype=float)
+    return {
+        "dummy_majority": {
+            "label_ar": "خط الأساس: الفئة الأكثر شيوعًا",
+            "rule_ar": (
+                "التنبؤ دائمًا بالفئة الأكثر شيوعًا في التدريب (غير معرّض "
+                "للتعثر)؛ الدرجة ثابتة عند نسبة الانتشار في التدريب."
+            ),
+            "scores": np.full(len(df), prevalence),
+            "pred": np.full(len(df), majority, dtype=int),
+        },
+        "absences_only": {
+            "label_ar": "قاعدة الغياب فقط",
+            "rule_ar": "معرّض للتعثر إذا بلغ الغياب 10 أيام فأكثر؛ الدرجة هي عدد أيام الغياب.",
+            "scores": absences,
+            "pred": (absences >= 10).astype(int),
+        },
+        "g1_only": {
+            "label_ar": "قاعدة درجة الفترة الأولى فقط",
+            "rule_ar": (
+                "معرّض للتعثر إذا كانت درجة الفترة الأولى أقل من 10 من 20؛ "
+                "الدرجة هي سالب الدرجة (الأقل درجة = الأعلى خطورة)."
+            ),
+            "scores": -g1,
+            "pred": (g1 < 10).astype(int),
+        },
+    }
+
+
+def _baselines(
+    df: pd.DataFrame,
+    y: np.ndarray,
+    idx_train: np.ndarray,
+    idx_test: np.ndarray,
+    models: dict[str, Any],
+) -> dict[str, Any]:
+    """Baselines on the same held-out split as the models, plus the same
+    rules applied fold-wise over the full reference set (cheap: no
+    fitting except the dummy's fold prevalence). Lift is reported both
+    ways so the sign convention is unambiguous."""
+    from sklearn.model_selection import StratifiedKFold
+
+    y_train, y_test = y[idx_train], y[idx_test]
+    best_key = max(models, key=lambda k: models[k]["roc_auc"])
+    best = models[best_key]
+    splitter = StratifiedKFold(
+        n_splits=CV_FOLDS, shuffle=True, random_state=EVAL_SEED
+    )
+    folds = list(splitter.split(df, y))
+
+    result: dict[str, Any] = {}
+    for key, spec in _baseline_scores(df, idx_train, y_train).items():
+        test_metrics = _evaluate_model(
+            y_test,
+            np.asarray(spec["scores"])[idx_test],
+            spec["label_ar"],
+            y_pred=np.asarray(spec["pred"])[idx_test],
+            include_calibration=False,
+        )
+        fold_metrics: dict[str, list[float]] = {
+            name: [] for name in ("accuracy", "precision", "recall", "f1", "roc_auc")
+        }
+        for train_idx, fold_idx in folds:
+            fold_spec = _baseline_scores(df, train_idx, y[train_idx])[key]
+            values = _metric_values(
+                y[fold_idx],
+                np.asarray(fold_spec["scores"])[fold_idx],
+                np.asarray(fold_spec["pred"])[fold_idx],
+            )
+            for name, value in values.items():
+                fold_metrics[name].append(value)
+        result[key] = {
+            **test_metrics,
+            "rule_ar": spec["rule_ar"],
+            "cross_validation": {
+                name: {
+                    "mean": _round(float(np.mean(values))),
+                    "std": _round(float(np.std(values, ddof=1))),
+                }
+                for name, values in fold_metrics.items()
+            },
+            "lift_vs_best_model": {
+                "best_model": best_key,
+                "best_model_label_ar": best["label_ar"],
+                # Negative: how far this baseline sits below the best model.
+                "roc_auc_delta": _round(test_metrics["roc_auc"] - best["roc_auc"]),
+                "f1_delta": _round(test_metrics["f1"] - best["f1"]),
+                "recall_delta": _round(test_metrics["recall"] - best["recall"]),
+                # Positive: the best model's advantage over this baseline.
+                "best_model_lift": {
+                    "roc_auc": _round(best["roc_auc"] - test_metrics["roc_auc"]),
+                    "f1": _round(best["f1"] - test_metrics["f1"]),
+                    "recall": _round(best["recall"] - test_metrics["recall"]),
+                },
+            },
+        }
+    return result
+
+
+def _threshold_sweep(
+    y_test: np.ndarray, probs: np.ndarray, primary_key: str, label_ar: str
+) -> dict[str, Any]:
+    """Confusion counts of the primary model on the held-out split for
+    thresholds 0.30–0.90 (step 0.05). Analysis only: the production risk
+    bands (0.35 / 0.65) and the evaluation threshold (0.5) are unchanged."""
+    from sklearn.metrics import confusion_matrix
+
+    rows: list[dict[str, Any]] = []
+    for step in range(13):
+        threshold = round(0.30 + 0.05 * step, 2)
+        y_pred = (probs >= threshold).astype(int)
+        tn, fp, fn, tp = (
+            int(v) for v in confusion_matrix(y_test, y_pred, labels=[0, 1]).ravel()
+        )
+        precision = tp / (tp + fp) if tp + fp else 0.0
+        recall = tp / (tp + fn) if tp + fn else 0.0
+        f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+        rows.append(
+            {
+                "threshold": threshold,
+                "tp": tp,
+                "fp": fp,
+                "fn": fn,
+                "tn": tn,
+                "missed_at_risk": fn,
+                "false_alarms": fp,
+                "precision": _round(precision),
+                "recall": _round(recall),
+                "f1": _round(f1),
+            }
+        )
+    # Recommendation: among thresholds keeping recall >= 0.80 (missing an
+    # at-risk student costs more than a supportive false alarm), take the
+    # best F1; recommend a ±0.05 band around it.
+    candidates = [r for r in rows if r["recall"] >= 0.80] or rows
+    best_row = max(candidates, key=lambda r: (r["f1"], -r["threshold"]))
+    low = round(max(0.30, best_row["threshold"] - 0.05), 2)
+    high = round(min(0.90, best_row["threshold"] + 0.05), 2)
+    at_half = next(r for r in rows if r["threshold"] == 0.5)
+    recommended_ar = (
+        f"النطاق المقترح للمراجعة البشرية {low:.2f}–{high:.2f}: عند عتبة "
+        f"{best_row['threshold']:.2f} يفوّت النموذج {best_row['missed_at_risk']} "
+        f"طالبًا معرّضًا للتعثر مقابل {best_row['false_alarms']} إنذارًا كاذبًا "
+        f"(استدعاء {best_row['recall']:.3f}، دقة {best_row['precision']:.3f}، "
+        f"F1 {best_row['f1']:.3f})، مقارنة بعتبة 0.50 التي تفوّت "
+        f"{at_half['missed_at_risk']} وتُنذر كاذبًا {at_half['false_alarms']} مرة. "
+        "كلما انخفضت العتبة قلّ المُفوَّتون وزادت الإنذارات الكاذبة والعكس. "
+        "هذا تحليل على العينة المرجعية فقط ولا يغيّر عتبات الإنتاج الحالية "
+        "(خطورة متوسطة من 0.35 وعالية من 0.65) ولا عتبة التقييم 0.5."
+    )
+    return {
+        "primary_model": primary_key,
+        "primary_model_label_ar": label_ar,
+        "rows": rows,
+        "recommended_range": {"low": low, "high": high},
+        "recommended_range_ar": recommended_ar,
+        "note_ar": (
+            "مسح عتبات على مجموعة الاختبار المحتجزة للنموذج الأساسي المنشور "
+            "لهذا الأفق؛ المُفوَّتون = fn والإنذارات الكاذبة = fp."
+        ),
     }
 
 
 @lru_cache(maxsize=1)
 def model_evaluation() -> dict[str, Any]:
     """Train LR + RF per horizon on a stratified split of the UCI reference
-    data and evaluate on the held-out test set. Cached in-process; the
-    first call trains 4 small pipelines (~1k rows)."""
-    from sklearn.ensemble import RandomForestClassifier
-    from sklearn.linear_model import LogisticRegression
+    data and evaluate on the held-out test set, extended with 5-fold CV +
+    bootstrap CIs, simple-rule baselines and a threshold sweep. Cached
+    in-process (module-level lru_cache); the first call trains the split
+    models plus 20 small CV pipelines (~1k rows), repeats are instant.
+    Existing fields are unchanged (backward compatible)."""
     from sklearn.model_selection import train_test_split
 
     df = load_default_data()
@@ -174,36 +489,35 @@ def model_evaluation() -> dict[str, Any]:
     y_train, y_test = y[idx_train], y[idx_test]
 
     horizons: dict[str, Any] = {}
+    cross_validation: dict[str, Any] = {}
+    baselines: dict[str, Any] = {}
+    threshold_sweep: dict[str, Any] = {}
     for horizon, info_key in (("early", "early_prediction"), ("late", "late_prediction")):
         info = metrics[info_key]
         feature_cols: list[str] = info["features_used"]
         numeric_cols: list[str] = info["numeric_cols"]
         categorical_cols: list[str] = info["categorical_cols"]
         X = df[feature_cols]
-        classifiers = {
-            "logistic_regression": (
-                "الانحدار اللوجستي",
-                LogisticRegression(
-                    max_iter=1000, class_weight="balanced", random_state=EVAL_SEED
-                ),
-            ),
-            "random_forest": (
-                "الغابة العشوائية",
-                RandomForestClassifier(
-                    n_estimators=200,
-                    max_depth=8,
-                    class_weight="balanced",
-                    random_state=EVAL_SEED,
-                ),
-            ),
-        }
         models: dict[str, Any] = {}
-        for key, (label_ar, clf) in classifiers.items():
+        test_probs: dict[str, np.ndarray] = {}
+        for key, (label_ar, clf) in _classifiers().items():
             pipeline = _build_pipeline(numeric_cols, categorical_cols, clf)
             pipeline.fit(X.iloc[idx_train], y_train)
             probs = pipeline.predict_proba(X.iloc[idx_test])[:, 1]
+            test_probs[key] = probs
             models[key] = _evaluate_model(y_test, probs, label_ar)
-        horizons[horizon] = {"models": models}
+        primary_key = _BEST_MODEL_KEYS.get(str(info.get("best_model", "")), "logistic_regression")
+        horizons[horizon] = {
+            "models": models,
+            "primary_model": primary_key,
+            "primary_model_label_ar": models[primary_key]["label_ar"],
+        }
+        cross_validation[horizon] = _cross_validation(df, y, info)
+        baselines[horizon] = _baselines(df, y, idx_train, idx_test, models)
+        threshold_sweep[horizon] = _threshold_sweep(
+            y_test, test_probs[primary_key], primary_key,
+            models[primary_key]["label_ar"],
+        )
 
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -228,6 +542,39 @@ def model_evaluation() -> dict[str, Any]:
             "احتمالية متساوية العرض (الفئات الفارغة محذوفة)."
         ),
         "horizons": horizons,
+        "cross_validation": {
+            "folds": CV_FOLDS,
+            "seed": EVAL_SEED,
+            "threshold": EVAL_THRESHOLD,
+            "bootstrap_resamples": BOOTSTRAP_RESAMPLES,
+            "note_ar": (
+                "تحقق متقاطع طبقي من 5 طيات ببذرة ثابتة 42 على كامل العينة "
+                "المرجعية UCI (كل طالب في طية اختبار واحدة)؛ المتوسط ± الانحراف "
+                "المعياري عبر الطيات عند عتبة 0.5. فترات الثقة 95٪ بإعادة "
+                "معاينة bootstrap (500 عيّنة بسحب مع الإرجاع وببذرة ثابتة) "
+                "لأزواج (التصنيف الفعلي، الاحتمال) من التنبؤات خارج الطية "
+                "المجمّعة، وفترة الثقة هي المئويان 2.5 و97.5."
+            ),
+            "horizons": cross_validation,
+        },
+        "baselines": {
+            "note_ar": (
+                "خطوط أساس بقواعد بسيطة ثابتة سلفًا (غير مضبوطة على مجموعة "
+                "الاختبار) مقيّمة على نفس التقسيم المحتجز، مع تطبيق القواعد "
+                "نفسها عبر طيات التحقق المتقاطع الخمس على كامل العينة "
+                "المرجعية. الفارق السالب في lift_vs_best_model يعني تخلّف خط "
+                "الأساس عن أفضل نموذج، وbest_model_lift هو تقدّم النموذج عليه."
+            ),
+            "horizons": baselines,
+        },
+        "threshold_sweep": {
+            "note_ar": (
+                "تحليل عتبات قرار للنموذج الأساسي المنشور لكل أفق على مجموعة "
+                "الاختبار المحتجزة؛ لا يغيّر عتبات الإنتاج (0.35/0.65) ولا "
+                "عتبة التقييم 0.5."
+            ),
+            "horizons": threshold_sweep,
+        },
     }
 
 
@@ -438,6 +785,205 @@ def fairness_audit(students: list[dict[str, Any]] | None = None) -> dict[str, An
             "معدل خطورة عالية بين الفئات مقسومًا على أدناه."
         ),
         "groups": groups,
+    }
+
+
+# --------------------------------------------------------------------------
+# 5. Cohort drift (PSI) vs the UCI reference
+# --------------------------------------------------------------------------
+
+def _psi_status(psi: float) -> tuple[str, str]:
+    if psi < DRIFT_MONITOR_PSI:
+        return "stable", "مستقر"
+    if psi <= DRIFT_ALERT_PSI:
+        return "monitor", "مراقبة"
+    return "drift", "انحراف"
+
+
+def _psi_bins(
+    reference: np.ndarray, cohort: np.ndarray
+) -> tuple[float, list[dict[str, Any]]]:
+    """Population Stability Index with reference-derived bins.
+
+    Ordinal features with <= 6 distinct reference values (studytime,
+    failures, goout, health, ...) get one bin per reference value plus an
+    out-of-range bin for unseen cohort values; other numeric features get
+    reference decile (quantile) bins with open outer edges. Proportions
+    are smoothed with a 0.5 pseudo-count per bin before
+    PSI = sum((a-e)*ln(a/e)), so empty bins stay finite at small n."""
+    unique_ref = np.unique(reference)
+    if len(unique_ref) <= 6:
+        edges = np.concatenate(
+            ([-np.inf], (unique_ref[:-1] + unique_ref[1:]) / 2, [np.inf])
+        )
+        labels = [f"{value:g}" for value in unique_ref]
+    else:
+        quantiles = np.unique(np.quantile(reference, np.linspace(0, 1, 11)))
+        inner = quantiles[1:-1]
+        edges = np.concatenate(([-np.inf], inner, [np.inf]))
+        labels = []
+        bounds = [None, *inner.tolist(), None]
+        for i in range(len(edges) - 1):
+            low = "−∞" if bounds[i] is None else f"{bounds[i]:g}"
+            high = "∞" if bounds[i + 1] is None else f"{bounds[i + 1]:g}"
+            labels.append(f"{low} – {high}")
+    ref_counts, _ = np.histogram(reference, bins=edges)
+    cohort_counts, _ = np.histogram(cohort, bins=edges)
+    expected = (ref_counts + 0.5) / (len(reference) + 0.5 * len(ref_counts))
+    actual = (cohort_counts + 0.5) / (len(cohort) + 0.5 * len(cohort_counts))
+    psi = float(np.sum((actual - expected) * np.log(actual / expected)))
+    bins = [
+        {
+            "label_ar": labels[i],
+            "reference_pct": _round(float(ref_counts[i] / max(len(reference), 1) * 100), 2),
+            "cohort_pct": _round(float(cohort_counts[i] / max(len(cohort), 1) * 100), 2),
+        }
+        for i in range(len(labels))
+    ]
+    return psi, bins
+
+
+def model_drift(records: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """PSI drift of the current cohort vs the UCI reference per feature.
+
+    ``records`` are sheet cohort rows (Arabic or machine keys). An empty /
+    missing cohort returns an honest unavailable state — never fake
+    numbers. G2 is reported only when the cohort actually carries it."""
+    reference_df = load_default_data()
+    reference_n = int(len(reference_df))
+    cohort = [canonicalize_record_keys(dict(r)) for r in (records or [])]
+    base: dict[str, Any] = {
+        "reference_n": reference_n,
+        "reference_ar": "العينة المرجعية UCI (Cortez & Silva، 2008) — ليست بيانات مدرسة فعلية",
+        "method_ar": (
+            "مؤشر استقرار التوزيع PSI لكل متغير: فئات عشرية (quantile) من "
+            "توزيع المرجع للمتغيرات العددية، وفئة لكل قيمة للمتغيرات "
+            "الترتيبية قليلة القيم، مع تنعيم النسب بعدّ إضافي 0.5 لكل فئة. "
+            "أقل من 0.1 مستقر، و0.1–0.25 مراقبة، وأكثر من 0.25 انحراف."
+        ),
+    }
+    if not cohort:
+        return {
+            **base,
+            "available": False,
+            "cohort_n": 0,
+            "features": [],
+            "overall_psi_max": None,
+            "verdict_ar": "لا يمكن قياس الانحراف دون بيانات فوج حالي.",
+            "message_ar": (
+                "بيانات الفوج الحالي غير متاحة (جدول البيانات غير مربوط أو "
+                "فارغ)؛ لم تُحسب أي أرقام انحراف."
+            ),
+            "caveat_ar": "يُقاس الانحراف فقط عند توفر سجلات الطلاب الحالية من جدول البيانات.",
+        }
+
+    features: list[dict[str, Any]] = []
+    for feature in DRIFT_FEATURES:
+        reference = pd.to_numeric(reference_df[feature], errors="coerce").dropna().to_numpy(dtype=float)
+        cohort_values = pd.to_numeric(
+            pd.Series([r.get(feature) for r in cohort], dtype=object),
+            errors="coerce",
+        ).dropna().to_numpy(dtype=float)
+        label_ar = FEATURE_LABELS_AR.get(feature, feature)
+        if len(cohort_values) == 0:
+            features.append(
+                {
+                    "feature": feature,
+                    "label_ar": label_ar,
+                    "available": False,
+                    "psi": None,
+                    "status": "unavailable",
+                    "status_ar": "غير متاحة",
+                    "cohort_n": 0,
+                    "reference_n": int(len(reference)),
+                    "cohort_mean": None,
+                    "reference_mean": _round(float(reference.mean())),
+                    "cohort_median": None,
+                    "reference_median": _round(float(np.median(reference))),
+                    "bins": [],
+                }
+            )
+            continue
+        psi, bins = _psi_bins(reference, cohort_values)
+        status, status_ar = _psi_status(psi)
+        features.append(
+            {
+                "feature": feature,
+                "label_ar": label_ar,
+                "available": True,
+                "psi": _round(psi),
+                "status": status,
+                "status_ar": status_ar,
+                "cohort_n": int(len(cohort_values)),
+                "reference_n": int(len(reference)),
+                "cohort_mean": _round(float(cohort_values.mean())),
+                "reference_mean": _round(float(reference.mean())),
+                "cohort_median": _round(float(np.median(cohort_values))),
+                "reference_median": _round(float(np.median(reference))),
+                "bins": bins,
+            }
+        )
+
+    measured = [f for f in features if f["available"]]
+    if not measured:
+        return {
+            **base,
+            "available": False,
+            "cohort_n": len(cohort),
+            "features": features,
+            "overall_psi_max": None,
+            "verdict_ar": "لا توجد متغيرات قابلة للقياس في بيانات الفوج الحالي.",
+            "message_ar": (
+                "سجلات الفوج الحالي لا تحمل أيًا من متغيرات الانحراف "
+                "(الغياب والدرجات ووقت المذاكرة وغيرها)؛ لم تُحسب أرقام."
+            ),
+            "caveat_ar": "راجع أعمدة جدول البيانات ثم أعد المحاولة.",
+        }
+
+    worst = max(measured, key=lambda f: f["psi"])
+    drifted = [f for f in measured if f["status"] == "drift"]
+    monitored = [f for f in measured if f["status"] == "monitor"]
+    if drifted:
+        names = "، ".join(f"«{f['label_ar']}» ({f['psi']:.3f})" for f in drifted)
+        verdict_ar = (
+            f"انحراف ملحوظ عن العينة المرجعية في: {names}. توزيع الفوج الحالي "
+            "يختلف جوهريًا عن بيانات تدريب النموذج؛ راجع جودة الإدخال وسياق "
+            "المدرسة قبل تفسير درجات الخطورة، وفكّر في تحقق محلي."
+        )
+    elif monitored:
+        names = "، ".join(f"«{f['label_ar']}» ({f['psi']:.3f})" for f in monitored)
+        verdict_ar = (
+            f"انحراف متوسط يستحق المراقبة في: {names}، وبقية المتغيرات مستقرة. "
+            "تابع المؤشر شهريًا ولا تغيّر العتبات بناءً عليه وحده."
+        )
+    else:
+        verdict_ar = (
+            "توزيع الفوج الحالي مستقر وقريب من العينة المرجعية في جميع "
+            "المتغيرات المقاسة (PSI أقل من 0.1)."
+        )
+    caveat_ar = (
+        "تنبيه حجم العينة: الفوج الحالي صغير "
+        f"({len(cohort)} طالبًا، أقل من {DRIFT_SMALL_N})؛ قيم PSI غير مستقرة "
+        "وتتأثر بطلاب قلائل، فلا تُبنى عليها قرارات وحدها."
+        if len(cohort) < DRIFT_SMALL_N
+        else (
+            "PSI يقيس اختلاف التوزيع عن مرجع UCI فقط؛ اختلاف السياق المدرسي "
+            "متوقع ولا يعني وحده خطأ في البيانات أو النموذج."
+        )
+    )
+    return {
+        **base,
+        "available": True,
+        "cohort_n": len(cohort),
+        "features": features,
+        "overall_psi_max": worst["psi"],
+        "worst_feature": worst["feature"],
+        "worst_feature_label_ar": worst["label_ar"],
+        "drift_count": len(drifted),
+        "monitor_count": len(monitored),
+        "verdict_ar": verdict_ar,
+        "message_ar": verdict_ar,
+        "caveat_ar": caveat_ar,
     }
 
 
