@@ -16,10 +16,6 @@ import urllib.request
 
 fonts_dir = "/app/app/assets/fonts/"
 optional = {
-    "IBMPlexSansArabic-Regular.ttf":
-        "https://github.com/google/fonts/raw/main/ofl/ibmplexsansarabic/IBMPlexSansArabic-Regular.ttf",
-    "IBMPlexSansArabic-Bold.ttf":
-        "https://github.com/google/fonts/raw/main/ofl/ibmplexsansarabic/IBMPlexSansArabic-Bold.ttf",
     "Tajawal-Regular.ttf":
         "https://github.com/google/fonts/raw/main/ofl/tajawal/Tajawal-Regular.ttf",
     "Tajawal-Bold.ttf":

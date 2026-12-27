@@ -9,6 +9,7 @@ webhook it is a graceful offline demo seeded with the three scenarios.
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 from datetime import date, datetime, timezone
@@ -82,6 +83,55 @@ def effective_status(task: dict[str, Any], today: date | None = None) -> str:
     return "قيد التنفيذ" if status == "متأخرة" else status
 
 
+RECURRENCES = ("", "يومي", "أسبوعي", "شهري")
+_RECURRENCE_ALIASES = {
+    "": "", "none": "", "لا": "", "بدون": "",
+    "يومي": "يومي", "يوميًا": "يومي", "daily": "يومي",
+    "أسبوعي": "أسبوعي", "اسبوعي": "أسبوعي", "أسبوعيًا": "أسبوعي",
+    "weekly": "أسبوعي", "شهري": "شهري", "شهريًا": "شهري", "monthly": "شهري",
+}
+
+
+def normalize_recurrence(value: Any) -> str:
+    return _RECURRENCE_ALIASES.get(str(value or "").strip().lower(), "")
+
+
+def _as_json_list(value: Any) -> list[Any]:
+    if isinstance(value, list):
+        return value
+    if isinstance(value, str) and value.strip().startswith("["):
+        try:
+            parsed = json.loads(value)
+            return parsed if isinstance(parsed, list) else []
+        except ValueError:
+            return []
+    return []
+
+
+def _as_id_list(value: Any) -> list[str]:
+    if isinstance(value, list):
+        return [str(v).strip() for v in value if str(v).strip()]
+    return [p.strip() for p in re.split(r"[,،؛;\s]+", str(value or ""))
+            if p.strip()]
+
+
+def _as_focus_block(value: Any) -> dict[str, Any] | None:
+    if isinstance(value, dict) and value.get("date"):
+        return {"date": str(value.get("date", "")),
+                "start": str(value.get("start", "")),
+                "end": str(value.get("end", ""))}
+    if isinstance(value, str) and value.strip().startswith("{"):
+        try:
+            return _as_focus_block(json.loads(value))
+        except ValueError:
+            return None
+    m = re.match(r"(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})-(\d{2}:\d{2})",
+                 str(value or "").strip())
+    if m:
+        return {"date": m.group(1), "start": m.group(2), "end": m.group(3)}
+    return None
+
+
 def public_task(task: dict[str, Any], today: date | None = None) -> dict[str, Any]:
     today = today or _today()
     return {
@@ -98,6 +148,16 @@ def public_task(task: dict[str, Any], today: date | None = None) -> dict[str, An
         "created_at": task.get("created_at", ""),
         "updated_at": task.get("updated_at", ""),
         "completed_at": task.get("completed_at", ""),
+        # Wave 2 (additive): recurrence / dependencies / subtasks / focus.
+        "recurrence": normalize_recurrence(task.get("recurrence")),
+        "blocked_by": _as_id_list(task.get("blocked_by")),
+        "parent_task_id": task.get("parent_task_id", ""),
+        "focus_block": _as_focus_block(task.get("focus_block")),
+        "source": task.get("source", ""),
+        "attachments": _as_json_list(task.get("attachments")),
+        "comments": _as_json_list(task.get("comments")),
+        "activity": _as_json_list(task.get("activity")),
+        "next_occurrence_id": task.get("next_occurrence_id", ""),
     }
 
 
@@ -117,6 +177,10 @@ def public_meeting(meeting: dict[str, Any]) -> dict[str, Any]:
         "created_at": meeting.get("created_at", ""),
         "updated_at": meeting.get("updated_at", ""),
         "approved_at": meeting.get("approved_at", ""),
+        # Wave 2 (additive).
+        "source": meeting.get("source", ""),
+        "calendar_event_id": meeting.get("calendar_event_id", ""),
+        "attachments": _as_json_list(meeting.get("attachments")),
     }
 
 
@@ -147,6 +211,12 @@ class Store:
         self.whatsapp_opt_ins: dict[str, dict[str, Any]] = {}  # key: phone
         self.whatsapp_last_inbound: dict[str, str] = {}  # phone -> iso dt
         self.whatsapp_sent_log: list[dict[str, Any]] = []
+        # Wave 2 runtime state.
+        self.invites: dict[str, dict[str, Any]] = {}  # key: invite id
+        self.onboarding: dict[str, dict[str, bool]] = {}  # email -> item->done
+        self.outbound_log: list[dict[str, Any]] = []
+        self.outbound_overdue_notified: set[str] = set()  # "task_id|due_date"
+        self.ingest_drafts: dict[str, dict[str, Any]] = {}  # draft_id -> draft
         self.last_sync_at: str = ""
         self.last_sync_error: str = ""
 
@@ -172,6 +242,20 @@ class Store:
     def next_decision_id(self) -> str:
         return self._next_id("DEC", self.decisions)
 
+    def next_invite_id(self) -> str:
+        return self._next_id("INV", self.invites)
+
+    def log_activity(self, task: dict[str, Any], action: str,
+                     actor: str = "", details: str = "") -> None:
+        """Append to a task's activity timeline (capped, sanitized)."""
+        entry = {"time": _now_iso(), "action": sanitize_audit_text(action, 200),
+                 "actor": sanitize_audit_text(actor, 160),
+                 "details": sanitize_audit_text(details, 500)}
+        with self.lock:
+            activity = _as_json_list(task.get("activity"))
+            activity.append(entry)
+            task["activity"] = activity[-200:]
+
     def seed_demo(self, *, force: bool = False) -> dict[str, int]:
         with self.lock:
             if not self.is_empty and not force:
@@ -180,6 +264,8 @@ class Store:
             if force:
                 self.meetings, self.tasks = {}, {}
                 self.people, self.decisions = {}, {}
+                self.invites, self.ingest_drafts = {}, {}
+                self.outbound_overdue_notified = set()
             for person in data["people"]:
                 self._put_person(person)
             for meeting in data["meetings"]:

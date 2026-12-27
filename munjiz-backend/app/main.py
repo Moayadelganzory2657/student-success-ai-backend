@@ -46,6 +46,11 @@ from app.security import SecurityMiddleware, error_response
 from app.store import (Store, effective_status, is_overdue, normalize_status,
                        parse_date, public_decision, public_meeting,
                        public_person, public_task)
+from app.store import _as_id_list, normalize_recurrence
+from app.wave2 import (accept_invites_for, blocked_error_message,
+                       emit_outbound, has_dependency_cycle, open_blockers,
+                       register_wave2, scan_overdue_events,
+                       spawn_next_occurrence, validate_attachment_url)
 from app.webhook import (INVALID_CODE_MESSAGE_AR, AppsScriptWebhook,
                          WebhookError)
 from app.whatsapp import (WhatsAppError, create_tasks_from_drafts,
@@ -113,6 +118,12 @@ class TaskIn(BaseModel):
     meeting_id: str = ""
     description: str = Field(default="", max_length=2000)
     status: str = "جديدة"
+    recurrence: str = ""
+    blocked_by: list[str] = Field(default_factory=list, max_length=50)
+    parent_task_id: str = Field(default="", max_length=64)
+    source: str = Field(default="", max_length=80)
+    attachments: list[dict[str, Any]] = Field(default_factory=list,
+                                              max_length=50)
 
 
 class TaskPatchIn(BaseModel):
@@ -123,6 +134,10 @@ class TaskPatchIn(BaseModel):
     environment: str | None = Field(default=None, max_length=120)
     status: str | None = None
     description: str | None = Field(default=None, max_length=2000)
+    recurrence: str | None = None
+    blocked_by: list[str] | None = Field(default=None, max_length=50)
+    parent_task_id: str | None = Field(default=None, max_length=64)
+    focus_block: dict[str, Any] | None = None
 
 
 class PersonIn(BaseModel):
@@ -377,6 +392,9 @@ def create_app(settings: Settings | None = None,
             "auth_enabled": settings.auth_enabled,
             "demo_mode": not settings.auth_enabled,
             "webhook_configured": store.webhook is not None,
+            "notion_configured": settings.notion_configured,
+            "outbound_webhook_configured":
+                settings.outbound_webhook_configured,
             "gemini_configured": bool(settings.GEMINI_API_KEY.strip()),
             "gemini_model": settings.gemini_model,
             "counts": {"meetings": len(store.meetings), "tasks": len(store.tasks),
@@ -425,6 +443,8 @@ def create_app(settings: Settings | None = None,
     async def verify_code(body: VerifyCodeIn) -> dict[str, Any]:
         email = normalize_email(body.email)
         if not settings.auth_enabled:
+            if email:
+                accept_invites_for(store, email)
             user = Principal.demo()
             return {"token": "demo", "demo": True,
                     "user": {**user.public_user(), "email": email or user.email}}
@@ -467,12 +487,18 @@ def create_app(settings: Settings | None = None,
             raise ApiError(503, "Login email is not configured.",
                            "تسجيل الدخول غير مهيأ بعد (اربط Apps Script أولًا).",
                            "AUTH_NOT_CONFIGURED")
+        accepted_invite = accept_invites_for(store, email)
         local = store.find_person_by_email(email) or {}
         name = str(person.get("name") or local.get("name") or "").strip()
         environment = str(person.get("environment")
-                          or local.get("environment") or "").strip()
-        role = resolve_role(email, person.get("role") or local.get("role"),
-                            settings.admin_emails)
+                          or local.get("environment")
+                          or (accepted_invite or {}).get("environment")
+                          or "").strip()
+        role = resolve_role(
+            email,
+            person.get("role") or local.get("role")
+            or (accepted_invite or {}).get("role"),
+            settings.admin_emails)
         if name:
             store.add_person({"name": name, "email": email, "role": role,
                               "environment": environment}, write_through=False)
@@ -586,6 +612,10 @@ def create_app(settings: Settings | None = None,
                     "description": "", "calendar_event_id": "",
                     "created_at": date.today().isoformat(),
                     "updated_at": date.today().isoformat(), "completed_at": "",
+                    "recurrence": "", "blocked_by": [], "parent_task_id": "",
+                    "focus_block": None, "source": "اجتماع",
+                    "attachments": [], "comments": [], "activity": [],
+                    "next_occurrence_id": "",
                 }
                 store.tasks[task["id"]] = task
                 created_tasks.append(task)
@@ -608,6 +638,10 @@ def create_app(settings: Settings | None = None,
         store.push_meetings([meeting])
         if created_tasks:
             store.push_tasks(created_tasks)
+            for _task in created_tasks:
+                store.log_activity(_task, "إنشاء مهمة", user.name or user.email,
+                                   f"من اجتماع {meeting_id}")
+                emit_outbound(store, settings, "task.created", _task)
         if created_decisions:
             store.push_decisions(created_decisions)
         calendar: dict[str, Any] = {"created": 0, "skipped": True}
@@ -680,6 +714,21 @@ def create_app(settings: Settings | None = None,
     @app.post("/api/v1/tasks", status_code=201)
     async def create_task(body: TaskIn,
                           user: Principal = Depends(writer)) -> dict[str, Any]:
+        blocked_by = _as_id_list(body.blocked_by)
+        unknown = [b for b in blocked_by if b not in store.tasks]
+        if unknown:
+            raise ApiError(422, "Unknown blocked_by task.",
+                           f"مهام حاجبة غير موجودة: {'، '.join(unknown)}.",
+                           "VALIDATION_ERROR")
+        attachments = []
+        for raw in body.attachments:
+            validated = validate_attachment_url(str(raw.get("url") or ""))
+            if validated is None:
+                raise ApiError(422, "Attachment URL must be HTTPS.",
+                               "روابط المرفقات يجب أن تكون HTTPS صالحة.",
+                               "VALIDATION_ERROR")
+            attachments.append({**validated,
+                                "label": str(raw.get("label") or validated["kind"])})
         with store.lock:
             task = {
                 "id": store.next_task_id(), "meeting_id": body.meeting_id.strip(),
@@ -694,9 +743,18 @@ def create_app(settings: Settings | None = None,
                 "updated_at": date.today().isoformat(),
                 "completed_at": date.today().isoformat()
                 if normalize_status(body.status) == "منجزة" else "",
+                "recurrence": normalize_recurrence(body.recurrence),
+                "blocked_by": blocked_by,
+                "parent_task_id": body.parent_task_id.strip(),
+                "focus_block": None, "source": body.source.strip(),
+                "attachments": attachments, "comments": [], "activity": [],
+                "next_occurrence_id": "",
             }
             store.tasks[task["id"]] = task
+        store.log_activity(task, "إنشاء مهمة", user.name or user.email,
+                           task["title"])
         store.push_tasks([task])
+        emit_outbound(store, settings, "task.created", task)
         audit(user, "إنشاء مهمة", task["id"], task["title"])
         return public_task(task)
 
@@ -707,6 +765,31 @@ def create_app(settings: Settings | None = None,
         if task is None:
             raise _not_found("المهمة")
         old_status = normalize_status(task.get("status"))
+        if body.blocked_by is not None:
+            blocked_by = _as_id_list(body.blocked_by)
+            if task_id in blocked_by:
+                raise ApiError(422, "Task cannot block itself.",
+                               "لا يمكن أن تحجب المهمة نفسها.",
+                               "VALIDATION_ERROR")
+            unknown = [b for b in blocked_by if b not in store.tasks]
+            if unknown:
+                raise ApiError(422, "Unknown blocked_by task.",
+                               f"مهام حاجبة غير موجودة: {'، '.join(unknown)}.",
+                               "VALIDATION_ERROR")
+            if has_dependency_cycle(store, task_id, blocked_by):
+                raise ApiError(422, "Dependency cycle.",
+                               "تبعية دائرية: سلسلة الحجب تعود إلى المهمة "
+                               "نفسها.", "VALIDATION_ERROR")
+        if body.status is not None and \
+                normalize_status(body.status) == "منجزة" and \
+                old_status != "منجزة":
+            blockers = open_blockers(store, {
+                **task,
+                "blocked_by": body.blocked_by
+                if body.blocked_by is not None else task.get("blocked_by")})
+            if blockers:
+                raise ApiError(409, "Task is blocked.",
+                               blocked_error_message(blockers), "BLOCKED")
         with store.lock:
             if body.title is not None and body.title.strip():
                 task["title"] = body.title.strip()
@@ -729,12 +812,33 @@ def create_app(settings: Settings | None = None,
                 task["status"] = normalize_status(body.status)
                 task["completed_at"] = (date.today().isoformat()
                                         if task["status"] == "منجزة" else "")
+            if body.recurrence is not None:
+                task["recurrence"] = normalize_recurrence(body.recurrence)
+            if body.blocked_by is not None:
+                task["blocked_by"] = _as_id_list(body.blocked_by)
+            if body.parent_task_id is not None:
+                task["parent_task_id"] = body.parent_task_id.strip()
+            if body.focus_block is not None:
+                task["focus_block"] = body.focus_block or None
             task["updated_at"] = date.today().isoformat()
+        next_occurrence = None
+        if normalize_status(task.get("status")) == "منجزة" and \
+                old_status != "منجزة":
+            store.log_activity(task, "إنجاز مهمة", user.name or user.email)
+            next_occurrence = spawn_next_occurrence(store, settings, task)
+            emit_outbound(store, settings, "task.completed", task)
+        elif body.status is not None and \
+                normalize_status(body.status) != old_status:
+            store.log_activity(task, "تغيير حالة", user.name or user.email,
+                               f"{old_status} ← {task['status']}")
         store.push_tasks([task])
         if body.status is not None and normalize_status(body.status) != old_status:
             audit(user, "تغيير حالة مهمة", task_id,
                   f"{old_status} ← {task['status']}")
-        return public_task(task)
+        result = public_task(task)
+        if next_occurrence is not None:
+            result["next_occurrence"] = public_task(next_occurrence)
+        return result
 
     @app.delete("/api/v1/tasks/{task_id}")
     async def delete_task(task_id: str,
@@ -804,6 +908,7 @@ def create_app(settings: Settings | None = None,
     @app.post("/api/v1/reminders/send")
     async def send_reminders(body: RemindersIn,
                              user: Principal = Depends(writer)) -> dict[str, Any]:
+        scan_overdue_events(store, settings)
         today = date.today()
         horizon = (today + timedelta(days=3)).isoformat()
         due = [t for t in store.tasks.values()
@@ -1217,6 +1322,12 @@ def create_app(settings: Settings | None = None,
     @app.get("/api/v1/whatsapp/status")
     async def whatsapp_status(user: Principal = Depends(principal)) -> dict[str, Any]:
         return status_payload(store, settings)
+
+    # ------------------------------------------------------------- wave 2
+    register_wave2(app, settings=settings, store=store, principal=principal,
+                   writer=writer, admin=admin, audit=audit,
+                   api_error=ApiError, not_found=_not_found,
+                   weekly_payload=weekly_payload)
 
     return app
 

@@ -73,6 +73,22 @@ class Settings(BaseSettings):
 
     SEED_DEMO: bool = True  # auto-seed the 3 scenarios when the store is empty
 
+    # Wave 2 integrations (all optional; unset = test-mode logging only,
+    # tokens are never returned by any endpoint).
+    NOTION_TOKEN: str = ""
+    NOTION_DATABASE_ID: str = ""
+    OUTBOUND_WEBHOOK_URL: str = ""  # Make / n8n / Zapier catch-hook
+    OUTBOUND_WEBHOOK_SECRET: str = ""  # optional X-Munjiz-Secret header
+
+    @property
+    def notion_configured(self) -> bool:
+        return bool(self.NOTION_TOKEN.strip()
+                    and self.NOTION_DATABASE_ID.strip())
+
+    @property
+    def outbound_webhook_configured(self) -> bool:
+        return bool(self.OUTBOUND_WEBHOOK_URL.strip())
+
     # WhatsApp Business Platform (Cloud API). All optional: without
     # TOKEN + PHONE_NUMBER_ID (or with TEST_MODE on) sends are only logged.
     # Sending additionally requires per-recipient opt-in, and free-form
