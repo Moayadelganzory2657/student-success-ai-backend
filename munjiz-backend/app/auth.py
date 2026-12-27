@@ -40,6 +40,24 @@ def normalize_email(email: Any) -> str:
     return str(email or "").strip().lower()
 
 
+# Arabic-Indic (٠-٩) and Eastern Arabic (۰-۹) digits -> ASCII.
+_DIGIT_TRANSLATION = {
+    **{0x660 + i: str(i) for i in range(10)},
+    **{0x6F0 + i: str(i) for i in range(10)},
+}
+
+
+def normalize_login_code(code: Any) -> str:
+    """Canonicalize a typed/pasted login code before verification.
+
+    Users paste codes with spaces or dashes (``7 1 8 9 4 9``) or type them
+    with Arabic-Indic digits (``٧١٨٩٤٩``); the stored hash is over the plain
+    ASCII digits, so normalize first or a correct code looks invalid.
+    """
+    text = str(code or "").translate(_DIGIT_TRANSLATION)
+    return "".join(ch for ch in text if ch not in " \t\r\n-‐‑‒–—")
+
+
 def normalize_role(role: Any) -> str:
     raw = str(role or "").strip().lower()
     return _ROLE_ALIASES.get(raw, "viewer" if raw else "viewer")

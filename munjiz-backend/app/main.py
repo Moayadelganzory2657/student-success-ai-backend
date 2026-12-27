@@ -30,7 +30,8 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 from app.auth import (Principal, TokenError, issue_token, normalize_email,
-                      normalize_role, resolve_role, role_label_ar, verify_token)
+                      normalize_login_code, normalize_role, resolve_role,
+                      role_label_ar, verify_token)
 from app.config import CORS_ORIGIN_REGEX, Settings
 from app.exports import abstract_payload, publication_xlsx
 from app.extractor import analyze_transcript, normalize_priority
@@ -45,7 +46,8 @@ from app.security import SecurityMiddleware, error_response
 from app.store import (Store, effective_status, is_overdue, normalize_status,
                        parse_date, public_decision, public_meeting,
                        public_person, public_task)
-from app.webhook import AppsScriptWebhook, WebhookError
+from app.webhook import (INVALID_CODE_MESSAGE_AR, AppsScriptWebhook,
+                         WebhookError)
 from app.whatsapp import (WhatsAppError, create_tasks_from_drafts,
                           digest_payload, handle_command, inbox_payload,
                           mask_phone, opt_ins_payload, parse_and_analyze,
@@ -426,14 +428,25 @@ def create_app(settings: Settings | None = None,
             user = Principal.demo()
             return {"token": "demo", "demo": True,
                     "user": {**user.public_user(), "email": email or user.email}}
+        code = normalize_login_code(body.code)
         person: dict[str, Any] | None = None
         if store.webhook is not None:
-            result = store.webhook.call(
-                "verify_login_code", email=email, code=body.code.strip(),
-                is_admin=email in settings.admin_emails)
+            try:
+                result = store.webhook.call(
+                    "verify_login_code", email=email, code=code,
+                    is_admin=email in settings.admin_emails)
+            except WebhookError as exc:
+                if ("invalid_code" in exc.error_code
+                        or "expired" in exc.error_code
+                        or "invalid_code" in exc.message
+                        or "expired" in exc.message):
+                    raise ApiError(401, "Invalid or expired code.",
+                                   INVALID_CODE_MESSAGE_AR,
+                                   "INVALID_CODE") from exc
+                raise
             if not result.get("valid"):
                 raise ApiError(401, "Invalid or expired code.",
-                               "رمز التحقق غير صحيح أو منتهي الصلاحية.",
+                               INVALID_CODE_MESSAGE_AR,
                                "INVALID_CODE")
             person = result.get("person") or {}
         elif settings.LOGIN_CODE_DEV_MODE and settings.APP_ENV != "production":
@@ -441,12 +454,12 @@ def create_app(settings: Settings | None = None,
             ok = bool(record and record["exp"] > time.time()
                       and record["attempts"] < 5 and hmac.compare_digest(
                           record["hash"],
-                          hashlib.sha256(body.code.strip().encode()).hexdigest()))
+                          hashlib.sha256(code.encode()).hexdigest()))
             if record:
                 record["attempts"] += 1
             if not ok:
                 raise ApiError(401, "Invalid or expired code.",
-                               "رمز التحقق غير صحيح أو منتهي الصلاحية.",
+                               INVALID_CODE_MESSAGE_AR,
                                "INVALID_CODE")
             app.state.local_codes.pop(email, None)
             person = store.find_person_by_email(email) or {}

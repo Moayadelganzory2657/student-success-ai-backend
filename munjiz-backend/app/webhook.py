@@ -15,12 +15,19 @@ import httpx
 from app.config import Settings
 
 
+INVALID_CODE_MESSAGE_AR = (
+    "رمز التحقق غير صحيح أو منتهي الصلاحية. "
+    "اطلب رمزًا جديدًا وأدخل أحدث رمز فقط.")
+
+
 class WebhookError(RuntimeError):
-    def __init__(self, message: str, message_ar: str, status_code: int = 502) -> None:
+    def __init__(self, message: str, message_ar: str, status_code: int = 502,
+                 error_code: str = "") -> None:
         super().__init__(message)
         self.message = message
         self.message_ar = message_ar
         self.status_code = status_code
+        self.error_code = error_code
 
 
 class WebhookClient(Protocol):
@@ -64,8 +71,14 @@ class AppsScriptWebhook:
         if not isinstance(data, dict) or data.get("ok") is not True:
             error = str(data.get("error", "unknown_error")) if isinstance(data, dict) else "unknown_error"
             message_ar = str(data.get("message_ar") or "") if isinstance(data, dict) else ""
+            if "invalid_code" in error or "expired" in error:
+                # Login-code failure is a user error, not a sync failure:
+                # surface the Arabic guidance with 401, never the raw code.
+                raise WebhookError(f"Apps Script webhook error: {error}",
+                                   INVALID_CODE_MESSAGE_AR,
+                                   status_code=401, error_code=error)
             status = 401 if "unauthorized" in error else 502
             raise WebhookError(f"Apps Script webhook error: {error}",
                                message_ar or "فشلت مزامنة جداول البيانات.",
-                               status_code=status)
+                               status_code=status, error_code=error)
         return data
