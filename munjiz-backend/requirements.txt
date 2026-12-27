@@ -1,0 +1,11 @@
+# مُنجِز backend runtime (FastAPI). Slim: no pandas/ML — extraction is
+# Gemini + deterministic rules, persistence is Apps Script webhook.
+fastapi==0.141.1
+uvicorn==0.52.4
+pydantic==2.13.5
+pydantic-settings==2.15.0
+httpx==0.28.1
+reportlab==4.2.5
+arabic-reshaper==3.0.0
+python-bidi==0.6.6
+Pillow==11.3.0
