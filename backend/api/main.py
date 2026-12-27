@@ -30,8 +30,12 @@ from backend.api.schemas import (
     AuthVerifyCodeRequest,
     AuthVerifyCodeResponse,
     BatchPredictionResponse,
+    ExplainRequest,
+    FairnessRequest,
     InterventionCreateRequest,
+    InterventionImpactRequest,
     MonthlyRunRequest,
+    ResearchExportRequest,
     SubjectGradeRequest,
     VerifyReportResponse,
     BatchPredictRequest,
@@ -102,6 +106,14 @@ from backend.core.auth import (
     resolve_role,
     verify_token,
 )
+from backend.core.academic_analytics import (
+    explain_student,
+    fairness_audit,
+    intervention_impact,
+    model_evaluation,
+    research_export,
+)
+from backend.core.audit import audit_log
 from backend.core.security import SecurityMiddleware
 from backend.core.interventions import (
     generate_student_improvement_plan,
@@ -442,6 +454,22 @@ def _require_roles(principal: Principal, roles: tuple[str, ...]) -> None:
     if principal.unrestricted or principal.role in roles:
         return
     raise _forbidden()
+
+
+def _require_staff(principal: Principal) -> None:
+    """Admin/counselor/teacher (+ service key / auth-disabled mode).
+    Parent and unknown roles are forbidden."""
+    _require_roles(principal, ("admin", "counselor", "teacher"))
+
+
+def _require_admin(principal: Principal) -> None:
+    """Strict admin-only (research export, audit log): counselor/teacher/
+    parent are denied even though counselor is otherwise unrestricted.
+    The service API key and auth-disabled mode (APP_SECRET unset, the
+    pre-auth behavior) remain allowed."""
+    if principal.auth_method == "none" or principal.role in ("admin", "service"):
+        return
+    raise _forbidden("هذه الخدمة متاحة للإدارة فقط.")
 
 
 def _scope_batch_output(
@@ -854,7 +882,13 @@ def reports_generate(
             raise _forbidden("يمكنك إنشاء تقارير طالبك فقط.")
     core_req = ReportGenerationRequest(**req.model_dump())
     try:
-        return generate_report(core_req)
+        result = generate_report(core_req)
+        audit_log(
+            principal=principal, action="إنشاء تقرير",
+            target=str(req.audience),
+            details=f"وضع الإنشاء: {result.get('generation_mode', '')}",
+        )
+        return result
     except ValueError as exc:
         raise APIError(
             status_code=422,
@@ -1067,7 +1101,13 @@ def student_pdf_report(
         )
     if not can_access_student(principal, req.student_id, student):
         raise _forbidden("هذا الطالب خارج فصلك المسجل.")
-    return _build_student_pdf(transport, student, month, req.horizon)
+    result = _build_student_pdf(transport, student, month, req.horizon)
+    audit_log(
+        principal=principal, action="إنشاء تقرير PDF شهري",
+        target=req.student_id, details=f"الشهر: {month}",
+        transport=transport,
+    )
+    return result
 
 
 def _run_pdf_batch(
@@ -1114,6 +1154,12 @@ def student_pdf_batch(
     reports, errors = _run_pdf_batch(
         transport, records, month, req.horizon, req.offset, req.limit
     )
+    audit_log(
+        principal=principal, action="إنشاء تقارير PDF شهرية (دفعة)",
+        target=month,
+        details=f"أُنشئ {len(reports)} تقريرًا، أخطاء {len(errors)}",
+        transport=transport,
+    )
     return {"month": month, "generated": len(reports), "reports": reports, "errors": errors}
 
 
@@ -1131,9 +1177,19 @@ def contacts_sync_access(principal: Principal = Depends(require_auth)) -> dict[s
     _require_roles(principal, ("admin", "counselor"))
     transport = _require_transport()
     try:
-        return transport.sync_contacts_access()
+        result = transport.sync_contacts_access()
     except GoogleSheetsError as exc:
         raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+    audit_log(
+        principal=principal, action="مزامنة صلاحيات جهات الاتصال",
+        details=(
+            f"صلاحيات ممنوحة {result.get('granted', 0)}، "
+            f"مسحوبة {result.get('revoked', 0)}، "
+            f"متخطاة {len(result.get('skipped') or [])}"
+        ),
+        transport=transport,
+    )
+    return result
 
 
 @router.post("/reports/send-monthly-emails", tags=["Contacts & Email"])
@@ -1147,9 +1203,19 @@ def send_monthly_emails(
                        "وضع التجربة يتطلب بريدًا تجريبيًا واحدًا على الأقل.")
     transport = _require_transport()
     try:
-        return transport.send_monthly_emails(month, req.test_mode, req.test_emails)
+        result = transport.send_monthly_emails(month, req.test_mode, req.test_emails)
     except GoogleSheetsError as exc:
         raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+    audit_log(
+        principal=principal, action="إرسال الإيميلات الشهرية",
+        target=month,
+        details=(
+            f"أُرسل {result.get('sent', 0)} إيميلًا"
+            + (" (وضع التجربة)" if req.test_mode else "")
+        ),
+        transport=transport,
+    )
+    return result
 
 
 @router.post("/reports/class-summary", tags=["Reports & AI"])
@@ -1590,18 +1656,30 @@ def auth_verify_code(req: AuthVerifyCodeRequest) -> dict[str, Any]:
     except GoogleSheetsError as exc:
         lowered = exc.message.lower()
         if any(k in lowered for k in ("invalid", "expired", "not_found", "code")):
+            audit_log(
+                actor=email, action="محاولة تسجيل دخول فاشلة",
+                details="رمز غير صحيح أو منتهي الصلاحية", transport=transport,
+            )
             raise APIError(
                 401, "Invalid or expired login code.", "INVALID_CODE",
                 "رمز الدخول غير صحيح أو منتهي الصلاحية.",
             ) from exc
         raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
     if data.get("valid") is not True:
+        audit_log(
+            actor=email, action="محاولة تسجيل دخول فاشلة",
+            details="رمز غير صحيح أو منتهي الصلاحية", transport=transport,
+        )
         raise APIError(
             401, "Invalid or expired login code.", "INVALID_CODE",
             "رمز الدخول غير صحيح أو منتهي الصلاحية.",
         )
     role = resolve_role(email, data.get("role"), get_settings().admin_emails)
     if not role:
+        audit_log(
+            actor=email, action="محاولة تسجيل دخول فاشلة",
+            details="لا يوجد دور معيّن لهذا البريد", transport=transport,
+        )
         raise APIError(
             401, "Login code valid but no role is assigned.", "NO_ROLE",
             "لم يتم تعيين دور لهذا البريد؛ تواصل مع إدارة المدرسة.",
@@ -1612,6 +1690,10 @@ def auth_verify_code(req: AuthVerifyCodeRequest) -> dict[str, Any]:
     token = issue_token(
         secret, email=email, role=role,
         student_id=student_id, class_name=class_name, name=name,
+    )
+    audit_log(
+        actor=email, role=role, action="تسجيل دخول ناجح",
+        transport=transport,
     )
     return {
         "token": token,
@@ -1737,6 +1819,20 @@ def monthly_run(
         summary["followups"] = {"skipped": True,
                                 "reason": "not_first_chunk" if req.create_followups is None else "disabled",
                                 "message_ar": "تم تخطي أحداث المتابعة في هذه الدفعة."}
+    emails_sent = (
+        summary["emails"].get("sent", 0)
+        if isinstance(summary.get("emails"), dict) else 0
+    )
+    audit_log(
+        principal=principal, action="التشغيل الشهري",
+        target=month,
+        details=(
+            f"تقارير مُنشأة {len(reports)} من {total} طالبًا "
+            f"(بدءًا من {req.offset})، إيميلات مرسلة {emails_sent}، "
+            f"أخطاء {len(errors)}"
+        ),
+        transport=transport,
+    )
     return summary
 
 
@@ -2068,6 +2164,155 @@ def get_subject_grades(
         ]
     return {"student_id": sid or None, "month": month, "grades": grades,
             "count": len(grades)}
+
+
+# --------------------------------------------------------------------------
+# Academic-quality upgrades: evaluation / explain / fairness / impact /
+# research export / audit log (computation in core/academic_analytics.py)
+# --------------------------------------------------------------------------
+
+@router.get("/model/evaluation", tags=["Academic Quality"])
+def get_model_evaluation(
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """LR vs RF per horizon on the UCI reference data (stratified split,
+    seed 42, cached). Staff only; parent/unknown roles are forbidden."""
+    _require_staff(principal)
+    return model_evaluation()
+
+
+@router.post("/predict/explain", tags=["Academic Quality"])
+def predict_explain(
+    req: ExplainRequest, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
+    """Top-8 signed drivers for one student from the serving model.
+    Parent/unknown roles may only explain their own student_id (a payload
+    without student_id is a hypothetical record, as in /predict/single)."""
+    payload_sid = str(req.student.get("student_id") or "").strip()
+    if payload_sid and not can_access_student(principal, payload_sid, req.student):
+        raise _forbidden("يمكنك عرض بيانات طالبك فقط.")
+    try:
+        return explain_student(req.student, horizon=req.horizon)
+    except ValueError as exc:
+        raise APIError(
+            status_code=422,
+            detail=str(exc),
+            error_code="INVALID_STUDENT_PAYLOAD",
+            message_ar="بيانات الطالب غير صالحة؛ راجع الحقول والقيم المسموحة.",
+        ) from exc
+
+
+@router.post("/model/fairness", tags=["Academic Quality"])
+def post_model_fairness(
+    req: FairnessRequest, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
+    """High-risk rate per demographic category (sex/address/famsize/
+    Pstatus/guardian). Empty students = UCI reference cohort. Staff only;
+    aggregates only, no student identifiers in the response."""
+    _require_staff(principal)
+    try:
+        return fairness_audit(req.students or None)
+    except ValueError as exc:
+        raise APIError(
+            status_code=422,
+            detail=str(exc),
+            error_code="INVALID_STUDENT_PAYLOAD",
+            message_ar="بيانات الطلاب غير صالحة؛ راجع الحقول والقيم المسموحة.",
+        ) from exc
+
+
+@router.post("/reports/intervention-impact", tags=["Academic Quality"])
+def post_intervention_impact(
+    req: InterventionImpactRequest,
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Risk movement between two monthly report snapshots. Parent/unknown
+    roles are forbidden; teachers are filtered to their class when the
+    section carries one (records without a class pass, the documented
+    auth.py limitation). Omit both months to discover available_months."""
+    _require_staff(principal)
+    month_a = _validate_month(req.month_a) if req.month_a else None
+    month_b = _validate_month(req.month_b) if req.month_b else None
+    transport = _require_transport()
+    try:
+        sections = transport.get_all_report_sections()
+    except GoogleSheetsError as exc:
+        if "unknown" in exc.message.lower() or "غير معروف" in exc.message:
+            # Webhook still on the previous Code.gs version: honest empty
+            # state instead of a hard failure (deploy note: paste the new
+            # Code.gs + rerun setupWorkbook()).
+            result = intervention_impact([], month_a, month_b)
+            result["note_ar"] = (
+                "أقسام التقارير الشهرية غير متاحة بعد من جدول البيانات؛ "
+                "حدّث Code.gs وأعد تشغيل setupWorkbook() ثم أعد المحاولة. "
+                "يُبنى هذا المؤشر مع تراكم قسم تقرير لكل طالب كل شهر."
+            )
+            return result
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+    if not principal.unrestricted:
+        sections = [s for s in sections if can_access_record(principal, s)]
+    return intervention_impact(sections, month_a, month_b)
+
+
+@router.post("/export/research", tags=["Academic Quality"])
+def post_research_export(
+    req: ResearchExportRequest, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
+    """Anonymized research CSV + data dictionary. Admin only. Whitelist
+    columns only — no names/photos/emails/contacts/class ever leave here;
+    student_id is SHA-256 pseudonymized (بحث-…) unless disabled. Empty
+    students = current sheet cohort via get_students. Audit-logged."""
+    _require_admin(principal)
+    students = req.students or []
+    transport = AppsScriptTransport.from_settings()
+    if not students:
+        transport = _require_transport()
+        try:
+            students = transport.read_records("", "الطلاب")
+        except GoogleSheetsError as exc:
+            raise APIError(
+                exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar
+            ) from exc
+    result = research_export(students, pseudonymize=req.pseudonymize)
+    audit_log(
+        principal=principal, action="تصدير بحثي مجهول",
+        target=result["filename"],
+        details=(
+            f"صفوف {result['rows']}، أعمدة {result['column_count']}، "
+            f"تعمية المعرّفات: {'نعم' if req.pseudonymize else 'لا'}"
+        ),
+        transport=transport,
+    )
+    return result
+
+
+@router.get("/audit", tags=["Academic Quality"])
+def get_audit_log(
+    limit: int = Query(200, ge=1, le=1000),
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Latest audit entries (سجل_التدقيق), newest first. Admin only."""
+    _require_admin(principal)
+    transport = _require_transport()
+    try:
+        entries = transport.get_audit(limit)
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+    normalized = []
+    for entry in entries[:limit]:
+        if not isinstance(entry, dict):
+            continue
+        normalized.append(
+            {
+                "time": str(entry.get("time") or entry.get("الوقت") or ""),
+                "actor": str(entry.get("actor") or entry.get("البريد") or ""),
+                "role": str(entry.get("role") or entry.get("الدور") or ""),
+                "action": str(entry.get("action") or entry.get("الإجراء") or ""),
+                "target": str(entry.get("target") or entry.get("الهدف") or ""),
+                "details": str(entry.get("details") or entry.get("التفاصيل") or ""),
+            }
+        )
+    return {"entries": normalized, "count": len(normalized)}
 
 
 app.include_router(router)

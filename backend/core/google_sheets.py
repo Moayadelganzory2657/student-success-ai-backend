@@ -359,6 +359,20 @@ class AppsScriptTransport:
             "get_subject_grades", student_id=student_id, month=month
         )
 
+    # -- Academic-quality upgrades: monthly sections + audit log ----------
+    def get_all_report_sections(self) -> list[dict[str, Any]]:
+        """All monthly report sections (student_id/month/risk/plan_status/
+        class_name) for intervention-impact comparison."""
+        data = self._post("get_all_report_sections")
+        return data.get("sections") or []
+
+    def append_audit(self, entry: dict[str, Any]) -> dict[str, Any]:
+        return self._post("append_audit", entry=entry)
+
+    def get_audit(self, limit: int = 200) -> list[dict[str, Any]]:
+        data = self._post("get_audit", limit=limit)
+        return data.get("entries") or []
+
 
 def _plan_payloads(plans_by_id: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     """Flatten improvement plans into the Code.gs upsertPlans_ row shape."""

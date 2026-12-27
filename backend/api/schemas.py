@@ -420,6 +420,29 @@ class InterventionCreateRequest(BaseModel):
     notes: str = Field(default="", max_length=1000)
 
 
+# --- Academic-quality upgrades ----------------------------------------------
+
+class ExplainRequest(_HorizonInput):
+    student: dict[str, Any]
+
+
+class FairnessRequest(BaseModel):
+    # Empty/omitted = UCI reference cohort (honestly labelled in source_ar).
+    students: list[dict[str, Any]] | None = Field(default=None, max_length=1000)
+
+
+class InterventionImpactRequest(BaseModel):
+    # Both optional: omit to discover available_months.
+    month_a: str | None = Field(default=None, pattern=MONTH_PATTERN)
+    month_b: str | None = Field(default=None, pattern=MONTH_PATTERN)
+
+
+class ResearchExportRequest(BaseModel):
+    # Empty/omitted = fetch current cohort from the sheet (get_students).
+    students: list[dict[str, Any]] | None = Field(default=None, max_length=2000)
+    pseudonymize: bool = True
+
+
 class SubjectGradeRequest(BaseModel):
     student_id: str = Field(pattern=STUDENT_ID_PATTERN)
     month: str = Field(pattern=MONTH_PATTERN)
