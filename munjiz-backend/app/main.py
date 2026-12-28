@@ -32,6 +32,9 @@ from pydantic import BaseModel, Field
 from app.auth import (Principal, TokenError, issue_token, normalize_email,
                       normalize_login_code, normalize_role, resolve_role,
                       role_label_ar, verify_token)
+from app.commitments import (annotate_drafts, classification_summary,
+                             commitment_graph, ensure_evidence,
+                             integrations_hub, merge_or_create)
 from app.config import CORS_ORIGIN_REGEX, Settings
 from app.exports import abstract_payload, publication_xlsx
 from app.extractor import analyze_transcript, normalize_priority
@@ -101,6 +104,12 @@ class TaskDraftIn(BaseModel):
     due_date: str = ""
     priority: str = "متوسطة"
     environment: str = Field(default="", max_length=120)
+    evidence_text: str = Field(default="", max_length=1000)
+    sender: str = Field(default="", max_length=160)
+    source: str = Field(default="", max_length=80)
+    extracted_at: str = ""
+    confidence: float | None = None
+    is_suggestion: bool = False
 
 
 class ApproveIn(BaseModel):
@@ -123,6 +132,9 @@ class TaskIn(BaseModel):
     blocked_by: list[str] = Field(default_factory=list, max_length=50)
     parent_task_id: str = Field(default="", max_length=64)
     source: str = Field(default="", max_length=80)
+    evidence_text: str = Field(default="", max_length=1000)
+    sender: str = Field(default="", max_length=160)
+    confidence: float | None = None
     attachments: list[dict[str, Any]] = Field(default_factory=list,
                                               max_length=50)
 
@@ -184,6 +196,9 @@ class WhatsAppDraftIn(BaseModel):
     environment: str = Field(default="", max_length=120)
     sender: str = Field(default="", max_length=160)
     snippet: str = Field(default="", max_length=1000)
+    evidence_text: str = Field(default="", max_length=1000)
+    confidence: float | None = None
+    is_suggestion: bool = False
 
 
 class WhatsAppApproveIn(BaseModel):
@@ -390,7 +405,9 @@ def create_app(settings: Settings | None = None,
     async def health() -> dict[str, Any]:
         return {
             "ok": True, "status": "ok", "service": "munjiz",
-            "name_ar": "مُنجِز", "version": settings.APP_VERSION,
+            "name_ar": "مُنجِز",
+            "tagline_ar": "نظام إدارة الالتزامات والقرارات",
+            "version": settings.APP_VERSION,
             "auth_enabled": settings.auth_enabled,
             "demo_mode": not settings.auth_enabled,
             "webhook_configured": store.webhook is not None,
@@ -411,6 +428,7 @@ def create_app(settings: Settings | None = None,
     @app.get("/")
     async def root() -> dict[str, Any]:
         return {"service": "munjiz", "name_ar": "مُنجِز",
+                "tagline_ar": "نظام إدارة الالتزامات والقرارات",
                 "health": "/api/v1/health"}
 
     # ----------------------------------------------------------------- auth
@@ -566,7 +584,11 @@ def create_app(settings: Settings | None = None,
             settings, meeting["transcript"],
             meeting_date=parse_date(meeting.get("date")) or date.today(),
             participants=list(meeting.get("participants") or []),
-            environment=str(meeting.get("environment") or ""))
+            environment=str(meeting.get("environment") or ""),
+            source="اجتماع")
+        annotate_drafts(result["tasks"], list(store.tasks.values()))
+        result["classification_summary"] = classification_summary(
+            result["tasks"])
         with store.lock:
             meeting["summary"] = result["summary"]
             meeting["decisions"] = result["decisions"]
@@ -594,19 +616,20 @@ def create_app(settings: Settings | None = None,
         drafts = body.tasks or [TaskDraftIn(**t) for t in
                                 meeting.get("proposed_tasks") or []]
         created_tasks: list[dict[str, Any]] = []
+        merged_tasks: list[dict[str, Any]] = []
+        conflict_tasks: list[dict[str, Any]] = []
         created_decisions: list[dict[str, Any]] = []
         with store.lock:
-            existing_titles = {t.get("title") for t in store.tasks.values()
-                               if t.get("meeting_id") == meeting_id}
             for draft in drafts:
                 title = draft.title.strip()
-                if not title or title in existing_titles:
+                if not title:
                     continue
+                parsed_due = parse_date(draft.due_date)
                 task = {
-                    "id": store.next_task_id(), "meeting_id": meeting_id,
+                    "id": "", "meeting_id": meeting_id,
                     "title": title, "owner": draft.owner.strip(),
-                    "due_date": (parse_date(draft.due_date) or
-                                 date.today() + timedelta(days=7)).isoformat(),
+                    # Never invent a deadline: empty stays empty.
+                    "due_date": parsed_due.isoformat() if parsed_due else "",
                     "priority": normalize_priority(draft.priority),
                     "status": "جديدة",
                     "environment": draft.environment.strip()
@@ -615,13 +638,27 @@ def create_app(settings: Settings | None = None,
                     "created_at": date.today().isoformat(),
                     "updated_at": date.today().isoformat(), "completed_at": "",
                     "recurrence": "", "blocked_by": [], "parent_task_id": "",
-                    "focus_block": None, "source": "اجتماع",
+                    "focus_block": None,
+                    "source": draft.source.strip() or "اجتماع",
+                    "evidence_text": draft.evidence_text.strip(),
+                    "sender": draft.sender.strip(),
+                    "extracted_at": draft.extracted_at.strip()
+                    or date.today().isoformat(),
+                    "confidence": draft.confidence,
+                    "approval_status": "معتمد",
+                    "is_suggestion": draft.is_suggestion,
                     "attachments": [], "comments": [], "activity": [],
                     "next_occurrence_id": "",
                 }
-                store.tasks[task["id"]] = task
-                created_tasks.append(task)
-                existing_titles.add(title)
+                result_task, outcome = merge_or_create(store, task)
+                if outcome == "created":
+                    created_tasks.append(result_task)
+                elif outcome == "merged":
+                    if result_task not in merged_tasks:
+                        merged_tasks.append(result_task)
+                else:
+                    if result_task not in conflict_tasks:
+                        conflict_tasks.append(result_task)
             existing_decisions = {d.get("text") for d in store.decisions.values()
                                   if d.get("meeting_id") == meeting_id}
             for text in decisions:
@@ -638,6 +675,8 @@ def create_app(settings: Settings | None = None,
                             "approved_at": date.today().isoformat(),
                             "updated_at": date.today().isoformat()})
         store.push_meetings([meeting])
+        if merged_tasks or conflict_tasks:
+            store.push_tasks(merged_tasks + conflict_tasks)
         if created_tasks:
             store.push_tasks(created_tasks)
             for _task in created_tasks:
@@ -663,9 +702,13 @@ def create_app(settings: Settings | None = None,
             except Exception:
                 reminders = {"sent": 0, "error": True}
         audit(user, "اعتماد اجتماع", meeting_id,
-              f"مهام منشأة: {len(created_tasks)}، قرارات: {len(created_decisions)}")
+              f"مهام منشأة: {len(created_tasks)}، مدموجة: "
+              f"{len(merged_tasks)}، متعارضة: {len(conflict_tasks)}، "
+              f"قرارات: {len(created_decisions)}")
         return {**public_meeting(meeting),
                 "tasks": [public_task(t) for t in created_tasks],
+                "merged_tasks": [public_task(t) for t in merged_tasks],
+                "conflict_tasks": [public_task(t) for t in conflict_tasks],
                 "decisions_created": [public_decision(d) for d in created_decisions],
                 "calendar": calendar, "reminders": reminders,
                 "message_ar": "اعتُمد الاجتماع وأُنشئت المهام والقرارات."}
@@ -731,28 +774,53 @@ def create_app(settings: Settings | None = None,
                                "VALIDATION_ERROR")
             attachments.append({**validated,
                                 "label": str(raw.get("label") or validated["kind"])})
-        with store.lock:
-            task = {
-                "id": store.next_task_id(), "meeting_id": body.meeting_id.strip(),
-                "title": body.title.strip(), "owner": body.owner.strip(),
-                "due_date": (parse_date(body.due_date) or
-                             date.today() + timedelta(days=7)).isoformat(),
-                "priority": normalize_priority(body.priority),
-                "status": normalize_status(body.status),
-                "environment": body.environment.strip(),
-                "description": body.description.strip(), "calendar_event_id": "",
-                "created_at": date.today().isoformat(),
-                "updated_at": date.today().isoformat(),
-                "completed_at": date.today().isoformat()
-                if normalize_status(body.status) == "منجزة" else "",
-                "recurrence": normalize_recurrence(body.recurrence),
-                "blocked_by": blocked_by,
-                "parent_task_id": body.parent_task_id.strip(),
-                "focus_block": None, "source": body.source.strip(),
-                "attachments": attachments, "comments": [], "activity": [],
-                "next_occurrence_id": "",
-            }
-            store.tasks[task["id"]] = task
+        parsed_due = parse_date(body.due_date)
+        task = {
+            "id": "", "meeting_id": body.meeting_id.strip(),
+            "title": body.title.strip(), "owner": body.owner.strip(),
+            # Never invent a deadline: empty stays empty.
+            "due_date": parsed_due.isoformat() if parsed_due else "",
+            "priority": normalize_priority(body.priority),
+            "status": normalize_status(body.status),
+            "environment": body.environment.strip(),
+            "description": body.description.strip(), "calendar_event_id": "",
+            "created_at": date.today().isoformat(),
+            "updated_at": date.today().isoformat(),
+            "completed_at": date.today().isoformat()
+            if normalize_status(body.status) == "منجزة" else "",
+            "recurrence": normalize_recurrence(body.recurrence),
+            "blocked_by": blocked_by,
+            "parent_task_id": body.parent_task_id.strip(),
+            "focus_block": None,
+            "source": body.source.strip() or "يدوي",
+            "evidence_text": body.evidence_text.strip()
+            or body.description.strip() or body.title.strip(),
+            "sender": body.sender.strip() or (user.name or user.email),
+            "extracted_at": date.today().isoformat(),
+            "confidence": body.confidence,
+            "approval_status": "معتمد",
+            "attachments": attachments, "comments": [], "activity": [],
+            "next_occurrence_id": "",
+        }
+        # Dedup across sources: a duplicate merges sources, a conflicting
+        # owner/deadline is recorded for human choice (see commitments).
+        task, outcome = merge_or_create(store, task)
+        if outcome != "created":
+            store.log_activity(
+                task, "دمج مصدر مكرر" if outcome == "merged"
+                else "تعارض بانتظار اختيار بشري",
+                user.name or user.email, task["title"])
+            store.push_tasks([task])
+            audit(user, "دمج مهمة مكررة" if outcome == "merged"
+                  else "تعارض مهمة", task["id"], task["title"])
+            result = public_task(task)
+            result["dedup_outcome"] = outcome
+            result["message_ar"] = (
+                "هذه المهمة موجودة؛ دُمج مصدرها الجديد فيها دون تكرار."
+                if outcome == "merged" else
+                "توجد مهمة بنفس العنوان بمسؤول أو موعد مختلف؛ سُجّل "
+                "التعارض لاختيارك ولم يُستبدل شيء.")
+            return result
         store.log_activity(task, "إنشاء مهمة", user.name or user.email,
                            task["title"])
         store.push_tasks([task])
@@ -965,6 +1033,16 @@ def create_app(settings: Settings | None = None,
     @app.get("/api/v1/evaluation")
     async def evaluation(user: Principal = Depends(principal)) -> dict[str, Any]:
         return evaluation_payload(settings)
+
+    @app.get("/api/v1/commitments/graph")
+    async def commitments_graph(user: Principal = Depends(principal)
+                                ) -> dict[str, Any]:
+        return commitment_graph(store)
+
+    @app.get("/api/v1/integrations/hub")
+    async def integrations_hub_route(user: Principal = Depends(principal)
+                                     ) -> dict[str, Any]:
+        return integrations_hub(store, settings)
 
     @app.get("/api/v1/workload")
     async def workload(user: Principal = Depends(principal)) -> dict[str, Any]:

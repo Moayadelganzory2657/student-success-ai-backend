@@ -158,6 +158,24 @@ def public_task(task: dict[str, Any], today: date | None = None) -> dict[str, An
         "comments": _as_json_list(task.get("comments")),
         "activity": _as_json_list(task.get("activity")),
         "next_occurrence_id": task.get("next_occurrence_id", ""),
+        # P0 evidence / smart-approval / commitment-graph fields.
+        "evidence_text": task.get("evidence_text", "") or task.get("snippet", ""),
+        "sender": task.get("sender", ""),
+        "extracted_at": task.get("extracted_at", ""),
+        "confidence": task.get("confidence"),
+        "approval_status": task.get("approval_status", "") or "معتمد",
+        "approval_class": task.get("approval_class", ""),
+        "approval_class_ar": task.get("approval_class_ar", ""),
+        "flags": _as_json_list(task.get("flags")) if not isinstance(
+            task.get("flags"), list) else list(task.get("flags") or []),
+        "fingerprint": task.get("fingerprint", ""),
+        "sources": _as_json_list(task.get("sources")),
+        "conflicts": _as_json_list(task.get("conflicts")),
+        "decision_id": task.get("decision_id", ""),
+        "request_text": task.get("request_text", ""),
+        "follow_up_task_id": task.get("follow_up_task_id", ""),
+        "follow_up_of": task.get("follow_up_of", ""),
+        "is_suggestion": bool(task.get("is_suggestion")),
     }
 
 

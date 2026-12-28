@@ -34,6 +34,7 @@ from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 from app.auth import Principal, normalize_email, normalize_role, role_label_ar
+from app.commitments import annotate_drafts, merge_or_create
 from app.config import BRAND_COLORS, Settings
 from app.extractor import analyze_transcript, normalize_priority
 from app.intelligence import schedule_week_payload
@@ -612,7 +613,7 @@ def _deck_data(store: Store, weekly: dict[str, Any]) -> list[dict[str, Any]]:
     slides: list[dict[str, Any]] = [
         {"title": "مُنجِز — التقرير الأسبوعي التنفيذي",
          "subtitle": weekly["week_label"],
-         "bullets": ["من اجتماعٍ ينتهي… إلى إنجازٍ يُتابَع"]},
+         "bullets": ["نظام إدارة الالتزامات والقرارات"]},
         {"title": "المؤشرات الرئيسية", "bullets": [
             f"إجمالي المهام: {kpis['total']}",
             f"منجزة: {kpis['done']} (نسبة الإنجاز {kpis['completion_rate']}%)",
@@ -665,7 +666,7 @@ def slides_html(store: Store, weekly: dict[str, Any]) -> str:
         sections.append(
             f"<section class='slide'><h1>{_html.escape(slide['title'])}</h1>"
             f"{subtitle}<ul>{bullets}</ul>"
-            "<footer>مُنجِز — من اجتماعٍ ينتهي… إلى إنجازٍ يُتابَع</footer>"
+            "<footer>مُنجِز — نظام إدارة الالتزامات والقرارات</footer>"
             "</section>")
     return f"""<!DOCTYPE html>
 <html lang="ar" dir="rtl"><head><meta charset="utf-8">
@@ -1164,6 +1165,11 @@ class DraftTaskIn(BaseModel):
     priority: str = "متوسطة"
     environment: str = Field(default="", max_length=120)
     recurrence: str = ""
+    evidence_text: str = Field(default="", max_length=1000)
+    sender: str = Field(default="", max_length=160)
+    extracted_at: str = ""
+    confidence: float | None = None
+    is_suggestion: bool = False
 
 
 class IngestApproveIn(BaseModel):
@@ -1235,36 +1241,43 @@ def _create_draft_tasks(store: Store, settings: Settings,
                         drafts: list[dict[str, Any]], *, source: str,
                         meeting_id: str = "",
                         environment: str = "") -> list[dict[str, Any]]:
+    """Approve drafts through dedup: duplicates merge sources, conflicts
+    are recorded for human choice, empty deadline stays empty."""
     created = []
-    with store.lock:
-        existing = {(t.get("title"), t.get("meeting_id"))
-                    for t in store.tasks.values()}
-        for draft in drafts:
-            title = str(draft.get("title") or "").strip()
-            if not title or (title, meeting_id) in existing:
-                continue
-            task = {
-                "id": store.next_task_id(), "meeting_id": meeting_id,
-                "title": title,
-                "owner": str(draft.get("owner") or "").strip(),
-                "due_date": (parse_date(draft.get("due_date"))
-                             or _today() + timedelta(days=7)).isoformat(),
-                "priority": normalize_priority(draft.get("priority")),
-                "status": "جديدة",
-                "environment": str(draft.get("environment") or "").strip()
-                or environment,
-                "description": str(draft.get("description") or ""),
-                "calendar_event_id": "", "created_at": _today().isoformat(),
-                "updated_at": _today().isoformat(), "completed_at": "",
-                "recurrence": normalize_recurrence(draft.get("recurrence")),
-                "blocked_by": _as_id_list(draft.get("blocked_by")),
-                "parent_task_id": "", "focus_block": None, "source": source,
-                "attachments": [], "comments": [], "activity": [],
-                "next_occurrence_id": "",
-            }
-            store.tasks[task["id"]] = task
-            created.append(task)
-            existing.add((title, meeting_id))
+    for draft in drafts:
+        title = str(draft.get("title") or "").strip()
+        if not title:
+            continue
+        parsed_due = parse_date(draft.get("due_date"))
+        task = {
+            "id": "", "meeting_id": meeting_id,
+            "title": title,
+            "owner": str(draft.get("owner") or "").strip(),
+            "due_date": parsed_due.isoformat() if parsed_due else "",
+            "priority": normalize_priority(draft.get("priority")),
+            "status": "جديدة",
+            "environment": str(draft.get("environment") or "").strip()
+            or environment,
+            "description": str(draft.get("description") or ""),
+            "calendar_event_id": "", "created_at": _today().isoformat(),
+            "updated_at": _today().isoformat(), "completed_at": "",
+            "recurrence": normalize_recurrence(draft.get("recurrence")),
+            "blocked_by": _as_id_list(draft.get("blocked_by")),
+            "parent_task_id": "", "focus_block": None, "source": source,
+            "evidence_text": str(draft.get("evidence_text")
+                                 or draft.get("snippet") or ""),
+            "sender": str(draft.get("sender") or ""),
+            "extracted_at": str(draft.get("extracted_at")
+                                or _today().isoformat()),
+            "confidence": draft.get("confidence"),
+            "approval_status": "معتمد",
+            "is_suggestion": bool(draft.get("is_suggestion")),
+            "attachments": [], "comments": [], "activity": [],
+            "next_occurrence_id": "",
+        }
+        result_task, outcome = merge_or_create(store, task)
+        if outcome == "created":
+            created.append(result_task)
     for task in created:
         store.log_activity(task, "إنشاء مهمة", "", f"المصدر: {source}")
     if created:
@@ -1297,7 +1310,9 @@ def register_wave2(app: FastAPI, *, settings: Settings, store: Store,
                          base_date: date | None = None) -> dict[str, Any]:
         result = analyze_transcript(
             settings, text, meeting_date=base_date or _today(),
-            participants=participants, environment=environment)
+            participants=participants, environment=environment,
+            source=source)
+        annotate_drafts(result["tasks"], list(store.tasks.values()))
         draft_id = "DRF-" + secrets.token_hex(4).upper()
         drafts = [{**t, "source": source} for t in result["tasks"]]
         with store.lock:

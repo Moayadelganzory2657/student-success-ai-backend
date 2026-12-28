@@ -24,6 +24,7 @@ from typing import Any
 
 import httpx
 
+from app.commitments import annotate_drafts, merge_or_create
 from app.config import Settings
 from app.extractor import analyze_transcript, fallback_extract, normalize_priority
 from app.intelligence import is_open, normalize_text, token_set
@@ -195,6 +196,11 @@ def _drafts_from_analysis(analysis: dict[str, Any],
             "environment": task.get("environment", ""),
             "source": "واتساب", "sender": sender,
             "snippet": snippet[:300],
+            "evidence_text": task.get("evidence_text") or snippet[:500],
+            "extracted_at": task.get("extracted_at") or date.today().isoformat(),
+            "confidence": task.get("confidence"),
+            "approval_status": "قيد المراجعة",
+            "is_suggestion": bool(task.get("is_suggestion")),
         })
     return drafts
 
@@ -214,7 +220,8 @@ def parse_and_analyze(settings: Settings, text: str,
     first_day = parse_date(messages[0]["timestamp"]) or date.today()
     analysis = analyze_transcript(
         settings, transcript, meeting_date=first_day,
-        participants=parsed["senders"], environment=environment)
+        participants=parsed["senders"], environment=environment,
+        source="واتساب")
     return {
         "messages": messages, "senders": parsed["senders"],
         "skipped": parsed["skipped"], "source_name": source_name,
@@ -226,35 +233,52 @@ def parse_and_analyze(settings: Settings, text: str,
 def create_tasks_from_drafts(store: Store,
                              drafts: list[dict[str, Any]]
                              ) -> list[dict[str, Any]]:
-    """Create real tasks from approved WhatsApp drafts (human gate)."""
+    """Create/merge real tasks from approved WhatsApp drafts (human gate).
+
+    Duplicates merge their WhatsApp source into the existing task and
+    conflicting owner/deadline values are recorded for human choice;
+    an empty deadline stays empty (never invented).
+    """
     created: list[dict[str, Any]] = []
     today = date.today()
-    with store.lock:
-        for draft in drafts:
-            title = str(draft.get("title") or "").strip()
-            if not title:
-                continue
-            description_bits = ["المصدر: واتساب"]
-            if str(draft.get("sender") or "").strip():
-                description_bits.append(f"المرسل: {draft['sender']}")
-            if str(draft.get("snippet") or "").strip():
-                description_bits.append(f"النص: {draft['snippet']}")
-            task = {
-                "id": store.next_task_id(), "meeting_id": "",
-                "title": title,
-                "owner": str(draft.get("owner") or "").strip(),
-                "due_date": (parse_date(draft.get("due_date"))
-                             or today + timedelta(days=7)).isoformat(),
-                "priority": normalize_priority(draft.get("priority")),
-                "status": "جديدة",
-                "environment": str(draft.get("environment") or "").strip(),
-                "description": "\n".join(description_bits),
-                "calendar_event_id": "",
-                "created_at": today.isoformat(),
-                "updated_at": today.isoformat(), "completed_at": "",
-            }
-            store.tasks[task["id"]] = task
-            created.append(task)
+    for draft in drafts:
+        title = str(draft.get("title") or "").strip()
+        if not title:
+            continue
+        description_bits = ["المصدر: واتساب"]
+        if str(draft.get("sender") or "").strip():
+            description_bits.append(f"المرسل: {draft['sender']}")
+        evidence = str(draft.get("evidence_text")
+                       or draft.get("snippet") or "").strip()
+        if evidence:
+            description_bits.append(f"النص: {evidence}")
+        parsed_due = parse_date(draft.get("due_date"))
+        task = {
+            "id": "", "meeting_id": "",
+            "title": title,
+            "owner": str(draft.get("owner") or "").strip(),
+            "due_date": parsed_due.isoformat() if parsed_due else "",
+            "priority": normalize_priority(draft.get("priority")),
+            "status": "جديدة",
+            "environment": str(draft.get("environment") or "").strip(),
+            "description": "\n".join(description_bits),
+            "calendar_event_id": "",
+            "created_at": today.isoformat(),
+            "updated_at": today.isoformat(), "completed_at": "",
+            "source": "واتساب",
+            "evidence_text": evidence,
+            "sender": str(draft.get("sender") or "").strip(),
+            "extracted_at": str(draft.get("extracted_at")
+                                or today.isoformat()),
+            "confidence": draft.get("confidence"),
+            "approval_status": "معتمد",
+            "is_suggestion": bool(draft.get("is_suggestion")),
+        }
+        result_task, outcome = merge_or_create(store, task)
+        if outcome == "created":
+            created.append(result_task)
+        elif result_task not in created:
+            created.append(result_task)
     if created:
         store.push_tasks(created)
     return created

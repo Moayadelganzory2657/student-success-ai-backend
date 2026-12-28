@@ -124,7 +124,11 @@ def _split_lines(transcript: str) -> list[tuple[str, str]]:
         if not line:
             continue
         m = re.match(r"^([^:：]{2,40})[:：]\s*(.+)$", line)
-        if m and not re.search(r"\d", m.group(1)):
+        # «المسؤول: …» / «قرار: …» are labels, not speakers.
+        labels = {"المسؤول", "مسؤول", "قرار", "خطر", "اقتراح", "ملاحظة",
+                  "المطلوب", "تنبيه"}
+        if m and not re.search(r"\d", m.group(1)) \
+                and m.group(1).strip() not in labels:
             out.append((m.group(1).strip(), m.group(2).strip()))
         else:
             out.append(("", line))
@@ -151,6 +155,19 @@ _TASK_PATTERNS = [
     re.compile(r"^المطلوب\s+من\s+(.+?)\s+(.+)"),
 ]
 _SELF_RE = re.compile(r"^(?:سأتولى|أتولى|سأقوم\s+بـ?|أقوم\s+بـ?)\s+(.+)")
+# P0 smart-approval signals: suggestion (not a decision) and cancellation.
+_SUGGESTION_RE = re.compile(
+    r"^(?:أقترح|اقترح|نقترح|يُقترح|يقترح|اقتراح)\s*[:：]?\s*(?:أن\s+)?(.+)$")
+_SUGGESTION_HINT_RE = re.compile(r"ربما|يمكننا|لو\s+أمكن|من\s+الممكن")
+_CANCELLED_RE = re.compile(
+    r"تم\s+إلغاء|أُلغي|ألغي|إلغاء\s+(?:مهمة|تكليف)|لا\s+داعي|لن\s+يتم|"
+    r"توقف\s+عن|أوقفوا|ملغاة|ملغي")
+# No-owner commitments: «المطلوب إرسال…» / «يجب إرسال…» — owner stays empty.
+_NO_OWNER_RE = re.compile(
+    r"^(?:المطلوب|يجب|ينبغي|يُرجى|يرجى)\s+(?:أن\s+)?(.+)$")
+# Colloquial: «يا عمر الحربي ابعت…» / «لازم نورة تجهز…» / «المفروض خالد يراجع…»
+_COLLOQUIAL_YA_RE = re.compile(r"^يا\s+(.+)$")
+_COLLOQUIAL_LAZIM_RE = re.compile(r"^(?:لازم|المفروض|ضروري)\s+(.+)$")
 # Owner captured by يتولى pattern may swallow title words; trim to a known
 # name when participants are known, else keep at most 3 words.
 def _trim_owner(owner: str, known_names: list[str]) -> tuple[str, str]:
@@ -164,20 +181,37 @@ def _trim_owner(owner: str, known_names: list[str]) -> tuple[str, str]:
     return owner, ""
 
 
+def _known_prefix(rest: str, known: list[str]) -> tuple[str, str]:
+    """Split «<known name> <rest>» when rest starts with a known name."""
+    for name in sorted(known, key=len, reverse=True):
+        if rest.startswith(name):
+            return name, rest[len(name):].strip(" بـ،,")
+    return "", rest
+
+
 def fallback_extract(transcript: str, *, meeting_date: date,
                      participants: list[str] | None = None,
-                     environment: str = "") -> dict[str, Any]:
-    """Deterministic Arabic extractor (no AI). Returns the analyze shape."""
+                     environment: str = "",
+                     source: str = "اجتماع") -> dict[str, Any]:
+    """Deterministic Arabic extractor (no AI). Returns the analyze shape.
+
+    P0: every task carries evidence (original sentence, sender, source,
+    extraction date, confidence, approval status). Owner/deadline are
+    never invented — empty stays empty and ``needs_completion`` flags it.
+    Suggestions are extracted but flagged; cancelled items are skipped.
+    Exact duplicates collapse; same title with a different owner/deadline
+    is kept so the approval layer can flag the conflict.
+    """
     known = [p.strip() for p in (participants or []) if str(p).strip()]
     decisions: list[str] = []
     risks: list[str] = []
     tasks: list[dict[str, Any]] = []
-    seen_titles: set[str] = set()
+    seen: set[tuple[str, str, str]] = set()
 
     for speaker, text in _split_lines(transcript):
-        for sentence in re.split(r"(?<=[.。])\s+", text):
+        for sentence in re.split(r"(?<=[.。؛])\s+", text):
             s = sentence.strip(" .")
-            if not s:
+            if not s or _CANCELLED_RE.search(s):
                 continue
             dec = _DECISION_RE.search(s)
             if dec:
@@ -190,46 +224,79 @@ def fallback_extract(transcript: str, *, meeting_date: date,
                 if risk and risk not in risks:
                     risks.append(risk)
                 # A risk line can still carry a task; fall through.
-            owner, title_raw = "", ""
-            self_m = _SELF_RE.match(s)
+            is_suggestion = bool(_SUGGESTION_HINT_RE.search(s))
+            body = s
+            sug = _SUGGESTION_RE.match(s)
+            if sug:
+                is_suggestion = True
+                body = sug.group(1).strip()
+            owner, title_raw, confidence = "", "", 0.85
+            self_m = _SELF_RE.match(body)
             if self_m and speaker:
-                owner, title_raw = speaker, self_m.group(1)
+                owner, title_raw, confidence = speaker, self_m.group(1), 0.9
             else:
                 for pattern in _TASK_PATTERNS:
-                    m = pattern.match(s)
-                    if m:
-                        if len(m.groups()) == 1:
-                            # «يتولى <الاسم> <المهمة>»: split by known name,
-                            # else assume a two-word owner name.
-                            rest = m.group(1).strip()
-                            owner, title_raw = "", rest
-                            for name in sorted(known, key=len, reverse=True):
-                                if rest.startswith(name):
-                                    owner = name
-                                    title_raw = rest[len(name):].strip(" بـ")
-                                    break
-                            if not owner:
-                                words = rest.split()
-                                owner = " ".join(words[:2])
-                                title_raw = " ".join(words[2:]).strip(" بـ")
-                        else:
-                            owner, extra = _trim_owner(m.group(1), known)
-                            title_raw = (extra + " " + m.group(2)).strip()
-                        break
+                    m = pattern.match(body)
+                    if not m:
+                        continue
+                    confidence = 0.95 if "المسؤول" in body else 0.88
+                    if len(m.groups()) == 1:
+                        rest = m.group(1).strip()
+                        owner, title_raw = _known_prefix(rest, known)
+                        if not owner:
+                            words = rest.split()
+                            owner = " ".join(words[:2])
+                            title_raw = " ".join(words[2:]).strip(" بـ")
+                            confidence = 0.75
+                    else:
+                        owner, extra = _trim_owner(m.group(1), known)
+                        title_raw = (extra + " " + m.group(2)).strip()
+                    break
+            if not title_raw:
+                ya = _COLLOQUIAL_YA_RE.match(body)
+                lazim = _COLLOQUIAL_LAZIM_RE.match(body)
+                colloquial = ya or lazim
+                if colloquial:
+                    rest = colloquial.group(1).strip()
+                    owner, title_raw = _known_prefix(rest, known)
+                    if owner and title_raw:
+                        confidence = 0.72
+                    elif lazim and not owner:
+                        # «لازم إرسال التقرير» — no owner named.
+                        owner, title_raw, confidence = "", rest, 0.6
+                    else:
+                        owner, title_raw = "", ""
+            if not title_raw:
+                no_owner = _NO_OWNER_RE.match(body)
+                if no_owner and not body.startswith("المطلوب من"):
+                    owner, title_raw, confidence = "", no_owner.group(1), 0.62
             if not title_raw:
                 continue
             title = _clean_title(title_raw)
-            if len(title) < 4 or title in seen_titles:
+            if len(title) < 4:
                 continue
-            seen_titles.add(title)
             due = parse_due_date(s, meeting_date)
+            due_iso = due.isoformat() if due else ""
+            key = (title, owner, due_iso)
+            if key in seen:
+                continue
+            seen.add(key)
+            if is_suggestion:
+                confidence = max(0.4, confidence - 0.18)
             tasks.append({
                 "title": title,
                 "owner": owner,
-                "due_date": (due or (meeting_date + timedelta(days=7))).isoformat(),
+                "due_date": due_iso,
                 "priority": _priority_from_text(s),
                 "environment": environment,
                 "needs_completion": not owner or due is None,
+                "evidence_text": s[:500],
+                "sender": speaker,
+                "source": source,
+                "extracted_at": date.today().isoformat(),
+                "confidence": round(confidence, 2),
+                "approval_status": "قيد المراجعة",
+                "is_suggestion": is_suggestion,
             })
 
     if decisions:
@@ -253,6 +320,10 @@ class _GeminiTask(BaseModel):
     due_date: str = ""
     priority: str = "متوسطة"
     environment: str = ""
+    evidence_text: str = Field(default="", max_length=1000)
+    sender: str = Field(default="", max_length=160)
+    confidence: float = 0.8
+    is_suggestion: bool = False
 
     @field_validator("priority", mode="before")
     @classmethod
@@ -281,19 +352,25 @@ def _gemini_prompt(transcript: str, *, meeting_date: date,
         '{"summary": "ملخص تنفيذي بالعربية", "decisions": ["قرار"], '
         '"tasks": [{"title": "عنوان المهمة", "owner": "اسم المسؤول", '
         '"due_date": "YYYY-MM-DD", "priority": "عالية|متوسطة|منخفضة", '
-        '"environment": "البيئة"}], "risks": ["خطر أو عائق"]}\n'
+        '"environment": "البيئة", "evidence_text": "الجملة الأصلية الدالة", '
+        '"sender": "قائلها", "confidence": 0.9, "is_suggestion": false}], '
+        '"risks": ["خطر أو عائق"]}\n'
         f"تاريخ الاجتماع: {meeting_date.isoformat()} — حوّل المواعيد النسبية "
         "(الخميس، غدًا، خلال أسبوع) إلى تواريخ فعلية بهذا التاريخ مرجعًا. "
         f"الحضور: {'، '.join(participants) or 'غير مذكورين'}. "
         f"البيئة: {environment or 'غير محددة'}. "
-        "لا تخترع مهام أو أسماء غير موجودة في النص. مهمة بلا مسؤول واضح اترك "
-        "owner فارغًا. الأولوية عالية عند عاجل/مهم.\n\nنص الاجتماع:\n"
+        "لا تخترع مهام أو أسماء أو مواعيد غير موجودة في النص: مهمة بلا "
+        "مسؤول واضح اترك owner فارغًا، وبلا موعد مذكور اترك due_date "
+        "فارغًا. الاقتراح ليس قرارًا: علّمه is_suggestion=true. المهام "
+        "الملغاة لا تستخرجها. evidence_text هي الجملة الأصلية حرفيًا. "
+        "الأولوية عالية عند عاجل/مهم.\n\nنص الاجتماع:\n"
         + transcript[:24000]
     )
 
 
 def gemini_extract(settings: Settings, transcript: str, *, meeting_date: date,
-                   participants: list[str], environment: str) -> dict[str, Any] | None:
+                   participants: list[str], environment: str,
+                   source: str = "اجتماع") -> dict[str, Any] | None:
     """Return validated analysis or None (caller falls back). Never raises."""
     api_key = settings.GEMINI_API_KEY.strip()
     if not api_key:
@@ -327,12 +404,20 @@ def gemini_extract(settings: Settings, transcript: str, *, meeting_date: date,
         return None
     tasks = []
     for task in parsed.tasks:
-        due = task.due_date or (meeting_date + timedelta(days=7)).isoformat()
+        if _CANCELLED_RE.search(task.evidence_text or task.title):
+            continue
         tasks.append({
             "title": _clean_title(task.title), "owner": task.owner.strip(),
-            "due_date": due, "priority": task.priority,
+            # Never invent a deadline: empty stays empty, flagged.
+            "due_date": task.due_date, "priority": task.priority,
             "environment": task.environment.strip() or environment,
             "needs_completion": not task.owner.strip() or not task.due_date,
+            "evidence_text": task.evidence_text.strip()[:500],
+            "sender": task.sender.strip(), "source": source,
+            "extracted_at": date.today().isoformat(),
+            "confidence": round(max(0.0, min(1.0, task.confidence)), 2),
+            "approval_status": "قيد المراجعة",
+            "is_suggestion": bool(task.is_suggestion),
         })
     return {
         "summary": parsed.summary.strip(),
@@ -345,12 +430,15 @@ def gemini_extract(settings: Settings, transcript: str, *, meeting_date: date,
 
 def analyze_transcript(settings: Settings, transcript: str, *, meeting_date: date,
                        participants: list[str] | None = None,
-                       environment: str = "") -> dict[str, Any]:
+                       environment: str = "",
+                       source: str = "اجتماع") -> dict[str, Any]:
     """Gemini when configured and valid; deterministic fallback otherwise."""
     participants = participants or []
     result = gemini_extract(settings, transcript, meeting_date=meeting_date,
-                            participants=participants, environment=environment)
+                            participants=participants, environment=environment,
+                            source=source)
     if result and (result["tasks"] or result["decisions"]):
         return result
     return fallback_extract(transcript, meeting_date=meeting_date,
-                            participants=participants, environment=environment)
+                            participants=participants, environment=environment,
+                            source=source)

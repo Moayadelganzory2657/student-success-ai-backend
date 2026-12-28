@@ -702,7 +702,7 @@ def notify_chat(settings: Settings, text: str,
                 "cardId": "munjiz-notify",
                 "card": {
                     "header": {"title": "مُنجِز",
-                               "subtitle": "من اجتماعٍ ينتهي… إلى إنجازٍ يُتابَع"},
+                               "subtitle": "نظام إدارة الالتزامات والقرارات"},
                     "sections": [{"widgets": [
                         {"textParagraph": {"text": text}}]}],
                 },

@@ -18,6 +18,7 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
+from app.commitments import extended_evaluation
 from app.config import Settings
 from app.extractor import fallback_extract, gemini_extract, normalize_priority
 from app.seed_data import EDU_TRANSCRIPT, GOV_TRANSCRIPT, SALES_TRANSCRIPT
@@ -265,6 +266,7 @@ def evaluation_payload(settings: Settings, *,
 
     return {
         "generated_at": now_iso(),
+        "extended": extended_evaluation(),
         "dataset": {
             "meetings": len(GOLD),
             "expected_tasks": sum(len(g["tasks"]) for g in GOLD),

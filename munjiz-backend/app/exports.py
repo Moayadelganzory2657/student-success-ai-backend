@@ -277,7 +277,7 @@ def abstract_payload(store: Store, settings: Settings) -> dict[str, Any]:
     dataset = evaluation["dataset"]
     env_ar = "، ".join(kpis["environments"]) or "غير محددة"
     abstract_ar = (
-        "يقدّم هذا العمل «مُنجِز»، مساعدَ عملياتٍ إدارية عربيًا يحوّل نصوص "
+        "يقدّم هذا العمل «مُنجِز»، نظامَ إدارة التزامات وقرارات عربيًا يحوّل نصوص "
         "الاجتماعات إلى قرارات ومهام بمسؤولين ومواعيد، مع مراجعة واعتماد "
         "بشريين قبل إنشاء أي مهمة أو إرسال أي تذكير. يعمل النظام بمستخرج "
         "حتمي بديل عند غياب نموذج لغوي، وباستخراج مهيكل عبر Gemini عند "
@@ -297,8 +297,8 @@ def abstract_payload(store: Store, settings: Settings) -> dict[str, Any]:
         "البشري بوابةَ الجودة الأساسية قبل التنفيذ."
     )
     abstract_en = (
-        "This work presents Munjiz, an Arabic administrative-operations "
-        "assistant that turns meeting transcripts into decisions and tasks "
+        "This work presents Munjiz, an Arabic commitment-and-decision management system "
+        "that turns meeting transcripts into evidenced commitments and decisions "
         "with owners and due dates, gated by human review and approval "
         "before any task is created or reminder sent. It runs a "
         "deterministic fallback extractor when no language model is "
@@ -324,10 +324,10 @@ def abstract_payload(store: Store, settings: Settings) -> dict[str, Any]:
     return {
         "abstract_ar": abstract_ar,
         "abstract_en": abstract_en,
-        "keywords_ar": ["مساعد عمليات إدارية", "استخراج المهام من الاجتماعات",
+        "keywords_ar": ["إدارة الالتزامات والقرارات", "استخراج المهام من الاجتماعات",
                         "معالجة اللغة العربية", "الإنسان في الحلقة",
                         "عبء العمل", "مخاطر المهام", "متابعة القرارات"],
-        "keywords_en": ["administrative operations assistant",
+        "keywords_en": ["commitment management system",
                         "meeting task extraction",
                         "Arabic natural language processing",
                         "human in the loop", "workload balancing",

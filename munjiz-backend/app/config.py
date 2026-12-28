@@ -18,7 +18,7 @@ FONTS_DIR = Path(__file__).resolve().parent / "assets" / "fonts"
 
 BRAND_NAME = "مُنجِز"
 BRAND_NAME_LATIN = "MUNJIZ"
-BRAND_TAGLINE = "من اجتماعٍ ينتهي… إلى إنجازٍ يُتابَع"
+BRAND_TAGLINE = "نظام إدارة الالتزامات والقرارات"
 BRAND_COLORS = {
     "deep_teal": "#0B3B39",
     "teal": "#14919B",
@@ -45,7 +45,7 @@ class Settings(BaseSettings):
         case_sensitive=False,
     )
 
-    APP_NAME: str = "مُنجِز — مساعد العمليات الإدارية"
+    APP_NAME: str = "مُنجِز — نظام إدارة الالتزامات والقرارات"
     APP_VERSION: str = "0.1.0"
     APP_ENV: Literal["development", "production"] = "development"
     # Optional friction gate: when set, writes need X-API-Key or a Bearer token.
