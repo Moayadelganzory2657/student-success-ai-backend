@@ -35,6 +35,7 @@ from app.auth import (Principal, TokenError, issue_token, normalize_email,
 from app.config import CORS_ORIGIN_REGEX, Settings
 from app.exports import abstract_payload, publication_xlsx
 from app.extractor import analyze_transcript, normalize_priority
+from app.google_wave3 import register_wave3
 from app.intelligence import (backup_export, backup_import, calendar_ics,
                               data_quality_payload, evaluation_payload,
                               fix_data_quality, notifications_payload,
@@ -325,7 +326,8 @@ def create_app(settings: Settings | None = None,
         CORSMiddleware, allow_origins=settings.cors_origins,
         allow_origin_regex=CORS_ORIGIN_REGEX, allow_credentials=False,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-API-Key"])
+        allow_headers=["Authorization", "Content-Type", "X-API-Key",
+                       "X-Sheet-Secret"])
 
     @app.exception_handler(ApiError)
     async def _api_error(_req: Request, exc: ApiError) -> JSONResponse:
@@ -1325,6 +1327,12 @@ def create_app(settings: Settings | None = None,
 
     # ------------------------------------------------------------- wave 2
     register_wave2(app, settings=settings, store=store, principal=principal,
+                   writer=writer, admin=admin, audit=audit,
+                   api_error=ApiError, not_found=_not_found,
+                   weekly_payload=weekly_payload)
+
+    # ------------------------------------------------------------- wave 3
+    register_wave3(app, settings=settings, store=store, principal=principal,
                    writer=writer, admin=admin, audit=audit,
                    api_error=ApiError, not_found=_not_found,
                    weekly_payload=weekly_payload)

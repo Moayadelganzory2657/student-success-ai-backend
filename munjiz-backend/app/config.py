@@ -59,7 +59,8 @@ class Settings(BaseSettings):
     LOGIN_CODE_DEV_MODE: bool = False
 
     RATE_LIMIT_PER_MINUTE: int = 120
-    MAX_BODY_BYTES: int = 4 * 1024 * 1024
+    # 8 MB: wave-3 Drive upload accepts 5 MB decoded (~6.7 MB base64 JSON).
+    MAX_BODY_BYTES: int = 8 * 1024 * 1024
     CORS_ORIGINS: str = ""  # extra comma-separated origins
 
     # Gemini extraction. Empty key = deterministic fallback extractor.
@@ -88,6 +89,25 @@ class Settings(BaseSettings):
     @property
     def outbound_webhook_configured(self) -> bool:
         return bool(self.OUTBOUND_WEBHOOK_URL.strip())
+
+    # Wave 3 Google integrations (all optional; Docs/Drive/Forms/Tasks go
+    # through the Apps Script webhook, Chat is a direct incoming webhook).
+    # URLs/secrets here are never returned except the public form/folder
+    # links; the Chat webhook URL embeds a key and stays server-side.
+    GOOGLE_FORM_URL: str = ""  # published intake-form link (public)
+    GOOGLE_DRIVE_FOLDER_URL: str = ""  # shared Drive folder link (public)
+    GOOGLE_CHAT_WEBHOOK_URL: str = ""  # incoming webhook (secret-bearing)
+    # Shared secret for POST /sync/sheet-edit (Apps Script onEdit trigger);
+    # falls back to SYNC_TOKEN when unset.
+    SHEET_EDIT_SECRET: str = ""
+
+    @property
+    def chat_configured(self) -> bool:
+        return bool(self.GOOGLE_CHAT_WEBHOOK_URL.strip())
+
+    @property
+    def sheet_edit_secret(self) -> str:
+        return (self.SHEET_EDIT_SECRET or self.sync_token).strip()
 
     # WhatsApp Business Platform (Cloud API). All optional: without
     # TOKEN + PHONE_NUMBER_ID (or with TEST_MODE on) sends are only logged.

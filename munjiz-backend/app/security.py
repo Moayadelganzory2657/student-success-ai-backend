@@ -35,6 +35,9 @@ _EXEMPT_WRITE_PATHS = {
     # Meta calls the WhatsApp webhook without our API key; it is guarded
     # by the verify token (GET) and X-Hub-Signature-256 HMAC (POST).
     "/api/v1/whatsapp/webhook",
+    # Apps Script onEdit trigger calls sheet-edit without our API key; it
+    # is guarded by the X-Sheet-Secret header check in google_wave3.
+    "/api/v1/sync/sheet-edit",
 }
 
 # Audio transcription accepts up to 15 MB decoded (~20 MB base64 + JSON).

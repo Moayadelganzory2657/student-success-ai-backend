@@ -217,6 +217,9 @@ class Store:
         self.outbound_log: list[dict[str, Any]] = []
         self.outbound_overdue_notified: set[str] = set()  # "task_id|due_date"
         self.ingest_drafts: dict[str, dict[str, Any]] = {}  # draft_id -> draft
+        # Wave 3 runtime state (in-memory; newest last, capped by writers).
+        self.sync_log: list[dict[str, Any]] = []
+        self.chat_log: list[dict[str, Any]] = []
         self.last_sync_at: str = ""
         self.last_sync_error: str = ""
 
