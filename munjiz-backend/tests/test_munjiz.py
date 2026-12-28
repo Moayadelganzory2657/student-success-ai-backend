@@ -122,8 +122,11 @@ class TestAuth(unittest.TestCase):
     def test_demo_mode_open_admin(self):
         client = demo_client()
         health = client.get("/api/v1/health").json()
-        self.assertFalse(health["auth_enabled"])
-        self.assertTrue(health["demo_mode"])
+        self.assertEqual(set(health), {"ok", "status", "service",
+                                       "name_ar", "tagline_ar"})
+        status = client.get("/api/v1/system/status").json()
+        self.assertFalse(status["auth_enabled"])
+        self.assertTrue(status["demo_mode"])
         self.assertEqual(client.get("/api/v1/dashboard").status_code, 200)
         verify = client.post("/api/v1/auth/verify-code",
                              json={"email": "x@example.com", "code": "000000"})
@@ -132,7 +135,7 @@ class TestAuth(unittest.TestCase):
     def test_magic_code_flow_and_viewer_readonly(self):
         webhook = FakeWebhook()
         settings = Settings(_env_file=None, APP_SECRET="test-secret",
-                            ADMIN_EMAILS="boss@example.com", SEED_DEMO=True)
+                            ADMIN_EMAILS="boss@munjiz-team.com", SEED_DEMO=True)
         store = Store(webhook=webhook)
         store.seed_demo()
         client = TestClient(create_app(settings, store))
@@ -142,13 +145,13 @@ class TestAuth(unittest.TestCase):
         self.assertIn("message_ar", denied.json())
         # Request + verify (member from people sheet).
         sent = client.post("/api/v1/auth/request-code",
-                           json={"email": "reham@example.com"})
+                           json={"email": "reham@school.edu.sa"})
         self.assertTrue(sent.json()["sent"])
         bad = client.post("/api/v1/auth/verify-code",
-                          json={"email": "reham@example.com", "code": "999999"})
+                          json={"email": "reham@school.edu.sa", "code": "999999"})
         self.assertEqual(bad.status_code, 401)
         ok = client.post("/api/v1/auth/verify-code",
-                         json={"email": "reham@example.com", "code": "123456"})
+                         json={"email": "reham@school.edu.sa", "code": "123456"})
         self.assertEqual(ok.status_code, 200)
         self.assertEqual(ok.json()["user"]["role"], "member")
         self.assertEqual(ok.json()["user"]["role_ar"], "عضو")
@@ -160,7 +163,7 @@ class TestAuth(unittest.TestCase):
                          .status_code, 403)
         # ADMIN_EMAILS always wins over the sheet role.
         admin = client.post("/api/v1/auth/verify-code",
-                            json={"email": "boss@example.com", "code": "123456"})
+                            json={"email": "boss@munjiz-team.com", "code": "123456"})
         self.assertEqual(admin.json()["user"]["role"], "admin")
         # Viewer token is read-only.
         viewer_token = issue_token("test-secret", email="v@example.com",
@@ -181,13 +184,13 @@ class TestAuth(unittest.TestCase):
     def test_spaced_and_arabic_digit_codes_verify(self):
         webhook = FakeWebhook()  # accepts code "123456"
         settings = Settings(_env_file=None, APP_SECRET="test-secret",
-                            ADMIN_EMAILS="boss@example.com", SEED_DEMO=True)
+                            ADMIN_EMAILS="boss@munjiz-team.com", SEED_DEMO=True)
         store = Store(webhook=webhook)
         store.seed_demo()
         client = TestClient(create_app(settings, store))
         for typed in ("1 2 3 4 5 6", "123-456", "١٢٣٤٥٦"):
             ok = client.post("/api/v1/auth/verify-code",
-                             json={"email": "reham@example.com", "code": typed})
+                             json={"email": "reham@school.edu.sa", "code": typed})
             self.assertEqual(ok.status_code, 200, typed)
         sent_codes = [p["code"] for a, p in webhook.calls
                       if a == "verify_login_code"]
@@ -204,13 +207,13 @@ class TestAuth(unittest.TestCase):
                 return super().call(action, **payload)
 
         settings = Settings(_env_file=None, APP_SECRET="test-secret",
-                            ADMIN_EMAILS="boss@example.com", SEED_DEMO=True)
+                            ADMIN_EMAILS="boss@munjiz-team.com", SEED_DEMO=True)
         store = Store(webhook=RejectingWebhook())
         store.seed_demo()
         client = TestClient(create_app(settings, store),
                             raise_server_exceptions=False)
         bad = client.post("/api/v1/auth/verify-code",
-                          json={"email": "reham@example.com", "code": "000000"})
+                          json={"email": "reham@school.edu.sa", "code": "000000"})
         self.assertEqual(bad.status_code, 401)
         body = bad.json()
         self.assertEqual(body["message_ar"], INVALID_CODE_MESSAGE_AR)

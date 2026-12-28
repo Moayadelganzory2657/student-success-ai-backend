@@ -67,6 +67,35 @@ def role_label_ar(role: Any) -> str:
     return ROLE_AR.get(normalize_role(role), "مراقب")
 
 
+PLACEHOLDER_DOMAINS = {"example.com", "example.org", "example.net"}
+
+
+def is_placeholder_email(email: Any) -> bool:
+    """Seed/demo addresses (@example.com etc.) can never log in."""
+    normalized = normalize_email(email)
+    return "@" not in normalized or normalized.rsplit("@", 1)[-1] in PLACEHOLDER_DOMAINS
+
+
+def login_eligibility(email: Any, admin_emails: Iterable[str],
+                      people: Iterable[dict[str, Any]] = (),
+                      invites: Iterable[dict[str, Any]] = ()) -> str | None:
+    """Invite-only gate: admin, people-sheet member (real email), or a
+    pending invite. Returns the eligibility source or None."""
+    normalized = normalize_email(email)
+    if is_placeholder_email(normalized):
+        return None
+    if is_admin_email(normalized, admin_emails):
+        return "admin"
+    for person in people:
+        if normalize_email(person.get("email")) == normalized:
+            return "person"
+    for invite in invites:
+        if (normalize_email(invite.get("email")) == normalized
+                and str(invite.get("status") or "") in ("قيد الانتظار", "pending")):
+            return "invite"
+    return None
+
+
 def is_admin_email(email: Any, admin_emails: Iterable[str]) -> bool:
     return normalize_email(email) in {normalize_email(e) for e in admin_emails}
 

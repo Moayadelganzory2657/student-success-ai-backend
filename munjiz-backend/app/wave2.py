@@ -33,7 +33,8 @@ from fastapi import Body, Depends, FastAPI
 from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
-from app.auth import Principal, normalize_email, normalize_role, role_label_ar
+from app.auth import (Principal, is_placeholder_email, normalize_email,
+                      normalize_role, role_label_ar)
 from app.commitments import annotate_drafts, merge_or_create
 from app.config import BRAND_COLORS, Settings
 from app.extractor import analyze_transcript, normalize_priority
@@ -1807,12 +1808,13 @@ def register_wave2(app: FastAPI, *, settings: Settings, store: Store,
     # ------------------------------------------- 9) invites + onboarding
     @app.post("/api/v1/invites", status_code=201)
     async def create_invite(body: InviteIn,
-                            user: Principal = Depends(writer)
+                            user: Principal = Depends(admin)
                             ) -> dict[str, Any]:
         email = normalize_email(body.email)
-        if not _EMAIL_RE.match(email):
+        if not _EMAIL_RE.match(email) or is_placeholder_email(email):
             raise api_error(422, "Invalid email.",
-                            "أدخل بريدًا إلكترونيًا صحيحًا.",
+                            "أدخل بريدًا حقيقيًا — عناوين example.com "
+                            "التجريبية لا تستطيع تسجيل الدخول.",
                             "VALIDATION_ERROR")
         with store.lock:
             for invite in store.invites.values():

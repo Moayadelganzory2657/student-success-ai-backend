@@ -29,7 +29,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
-from app.auth import (Principal, TokenError, issue_token, normalize_email,
+from app.auth import (Principal, TokenError, is_placeholder_email,
+                      issue_token, login_eligibility, normalize_email,
                       normalize_login_code, normalize_role, resolve_role,
                       role_label_ar, verify_token)
 from app.commitments import (annotate_drafts, classification_summary,
@@ -403,6 +404,17 @@ def create_app(settings: Settings | None = None,
     # --------------------------------------------------------------- health
     @app.get("/api/v1/health")
     async def health() -> dict[str, Any]:
+        # Public + minimal by design: no counts/config/emails leak to
+        # anyone who has the link. Details live behind login below.
+        return {"ok": True, "status": "ok", "service": "munjiz",
+                "name_ar": "مُنجِز",
+                "tagline_ar": "نظام إدارة الالتزامات والقرارات"}
+
+    @app.get("/api/v1/system/status")
+    async def system_status(user: Principal = Depends(principal)
+                            ) -> dict[str, Any]:
+        """Authenticated status for Settings/Google pages (clean cards)."""
+        webhook = store.webhook is not None
         return {
             "ok": True, "status": "ok", "service": "munjiz",
             "name_ar": "مُنجِز",
@@ -410,13 +422,16 @@ def create_app(settings: Settings | None = None,
             "version": settings.APP_VERSION,
             "auth_enabled": settings.auth_enabled,
             "demo_mode": not settings.auth_enabled,
-            "webhook_configured": store.webhook is not None,
+            "invite_only": True,
+            "webhook_configured": webhook,
+            "sheet_connected": webhook,
             "notion_configured": settings.notion_configured,
             "outbound_webhook_configured":
                 settings.outbound_webhook_configured,
             "gemini_configured": bool(settings.GEMINI_API_KEY.strip()),
             "gemini_model": settings.gemini_model,
-            "counts": {"meetings": len(store.meetings), "tasks": len(store.tasks),
+            "counts": {"meetings": len(store.meetings),
+                       "tasks": len(store.tasks),
                        "people": len(store.people),
                        "decisions": len(store.decisions)},
             "last_sync_at": store.last_sync_at,
@@ -441,14 +456,23 @@ def create_app(settings: Settings | None = None,
         if not settings.auth_enabled:
             return {"sent": False, "demo": True,
                     "message_ar": "الوضع التجريبي مفعّل: الدخول مفتوح دون رمز تحقق."}
+        generic = {"sent": True,
+                   "message_ar": "الدخول بالدعوة فقط: إذا كان بريدك مدعوًا أو "
+                                 "مسجلًا فسيصلك رمز تحقق من 6 أرقام."}
+        if is_placeholder_email(email):
+            return generic  # seed/demo addresses never receive codes
         is_admin = email in settings.admin_emails
         if store.webhook is not None:
             # Generic response either way (no account enumeration); Code.gs
-            # only actually emails people-sheet members / admins.
+            # is authoritative for the sheet: it only emails admins,
+            # people-sheet members with real emails, or pending invites.
             store.webhook.call("send_login_code", email=email, is_admin=is_admin)
-            return {"sent": True,
-                    "message_ar": "إذا كان بريدك مسجلًا فسيصلك رمز تحقق من 6 أرقام."}
+            return generic
         if settings.LOGIN_CODE_DEV_MODE and settings.APP_ENV != "production":
+            if login_eligibility(email, settings.admin_emails,
+                                 store.people.values(),
+                                 store.invites.values()) is None:
+                return generic  # unknown email: no code, no account
             code = f"{secrets.randbelow(1_000_000):06d}"
             app.state.local_codes[email] = {
                 "hash": hashlib.sha256(code.encode()).hexdigest(),
@@ -469,7 +493,11 @@ def create_app(settings: Settings | None = None,
             return {"token": "demo", "demo": True,
                     "user": {**user.public_user(), "email": email or user.email}}
         code = normalize_login_code(body.code)
+        if is_placeholder_email(email):
+            raise ApiError(401, "Invalid or expired code.",
+                           INVALID_CODE_MESSAGE_AR, "INVALID_CODE")
         person: dict[str, Any] | None = None
+        sheet_invite: dict[str, Any] | None = None
         if store.webhook is not None:
             try:
                 result = store.webhook.call(
@@ -489,6 +517,7 @@ def create_app(settings: Settings | None = None,
                                INVALID_CODE_MESSAGE_AR,
                                "INVALID_CODE")
             person = result.get("person") or {}
+            sheet_invite = result.get("invite") or None
         elif settings.LOGIN_CODE_DEV_MODE and settings.APP_ENV != "production":
             record = app.state.local_codes.get(email)
             ok = bool(record and record["exp"] > time.time()
@@ -507,7 +536,16 @@ def create_app(settings: Settings | None = None,
             raise ApiError(503, "Login email is not configured.",
                            "تسجيل الدخول غير مهيأ بعد (اربط Apps Script أولًا).",
                            "AUTH_NOT_CONFIGURED")
-        accepted_invite = accept_invites_for(store, email)
+        # Invite-only, enforced again here even with a valid code: admin,
+        # known member, pending invite, or Code.gs confirming a sheet
+        # member/invite. Unknown emails never get a token or an account.
+        eligible = login_eligibility(email, settings.admin_emails,
+                                     store.people.values(),
+                                     store.invites.values())
+        if eligible is None and not (sheet_invite or (person or {}).get("name")):
+            raise ApiError(401, "Invalid or expired code.",
+                           INVALID_CODE_MESSAGE_AR, "INVALID_CODE")
+        accepted_invite = accept_invites_for(store, email) or sheet_invite
         local = store.find_person_by_email(email) or {}
         name = str(person.get("name") or local.get("name") or "").strip()
         environment = str(person.get("environment")
@@ -519,6 +557,8 @@ def create_app(settings: Settings | None = None,
             person.get("role") or local.get("role")
             or (accepted_invite or {}).get("role"),
             settings.admin_emails)
+        if accepted_invite and not name:
+            name = email.split("@")[0]
         if name:
             store.add_person({"name": name, "email": email, "role": role,
                               "environment": environment}, write_through=False)

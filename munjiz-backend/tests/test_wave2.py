@@ -379,23 +379,23 @@ class TestInvitesOnboarding(unittest.TestCase):
     def test_invite_lifecycle_accept_on_login(self):
         client = demo_client()
         invite = client.post("/api/v1/invites", json={
-            "email": "New@Example.com", "role": "member",
+            "email": "New@Company.com", "role": "member",
             "environment": "تعليم"})
         self.assertEqual(invite.status_code, 201, invite.text)
         self.assertEqual(invite.json()["status"], "قيد الانتظار")
         dup = client.post("/api/v1/invites",
-                          json={"email": "new@example.com"})
+                          json={"email": "new@company.com"})
         self.assertTrue(dup.json()["duplicate"])
         pending = client.get("/api/v1/invites").json()
         self.assertEqual(pending["pending"], 1)
         # demo verify-code hook accepts the matching invite
         client.post("/api/v1/auth/verify-code",
-                    json={"email": "new@example.com", "code": "123456"})
+                    json={"email": "new@company.com", "code": "123456"})
         after = client.get("/api/v1/invites").json()
         self.assertEqual(after["pending"], 0)
         self.assertEqual(after["invites"][0]["status"], "مقبولة")
         people = client.get("/api/v1/people").json()["people"]
-        self.assertTrue(any(p["email"] == "new@example.com"
+        self.assertTrue(any(p["email"] == "new@company.com"
                             and p["environment"] == "تعليم"
                             for p in people))
 
@@ -463,10 +463,13 @@ class TestReportsCoachSchedule(unittest.TestCase):
         settings = Settings(_env_file=None, NOTION_TOKEN="t",
                             NOTION_DATABASE_ID="d",
                             OUTBOUND_WEBHOOK_URL="https://h.example/x")
-        health = demo_client(settings).get("/api/v1/health").json()
-        self.assertTrue(health["notion_configured"])
-        self.assertTrue(health["outbound_webhook_configured"])
-        self.assertNotIn("h.example", json.dumps(health))
+        client = demo_client(settings)
+        health = client.get("/api/v1/health").json()
+        self.assertNotIn("notion_configured", health)  # public = minimal
+        status = client.get("/api/v1/system/status").json()
+        self.assertTrue(status["notion_configured"])
+        self.assertTrue(status["outbound_webhook_configured"])
+        self.assertNotIn("h.example", json.dumps(status))
 
 
 if __name__ == "__main__":

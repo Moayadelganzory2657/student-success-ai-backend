@@ -933,16 +933,35 @@ def register_wave3(app: FastAPI, *, settings: Settings, store: Store,
     @app.get("/api/v1/google/status")
     async def google_status(user: Principal = Depends(principal)
                             ) -> dict[str, Any]:
+        webhook = store.webhook is not None
+        via = "متصل عبر Apps Script" if webhook else "جاهز للتفعيل"
         return {
             "gemini_configured": bool(settings.GEMINI_API_KEY.strip()),
             "model": settings.gemini_model,
             "ai_studio_url": AI_STUDIO_URL,
             "notebooklm_url": NOTEBOOKLM_URL,
-            "webhook_configured": store.webhook is not None,
+            "webhook_configured": webhook,
+            "sheet_connected": webhook,
+            # Drive/Docs/Tasks/Forms all run through the same Apps Script
+            # webhook (owner account) — report that honestly, never
+            # "unknown" while the webhook is configured.
+            "drive_configured": webhook,
+            "docs_configured": webhook,
+            "tasks_configured": webhook,
+            "google_tasks_configured": webhook,
+            "forms_configured": webhook or bool(settings.GOOGLE_FORM_URL.strip()),
+            "form_configured": webhook or bool(settings.GOOGLE_FORM_URL.strip()),
+            "drive_status_ar": via, "docs_status_ar": via,
+            "tasks_status_ar": via,
+            "forms_status_ar": ("النموذج جاهز" if settings.GOOGLE_FORM_URL.strip()
+                                else "جاهز للإنشاء عبر Apps Script" if webhook
+                                else "جاهز للتفعيل"),
             "chat_configured": settings.chat_configured,
             "form_url": settings.GOOGLE_FORM_URL.strip(),
             "drive_folder_url": settings.GOOGLE_DRIVE_FOLDER_URL.strip(),
             "sheet_edit_configured": bool(settings.sheet_edit_secret),
+            "last_sync_at": store.last_sync_at,
+            "last_sync_error": store.last_sync_error,
             "message_ar": "حالة تكاملات Google.",
         }
 
