@@ -400,7 +400,7 @@ def _plan_payloads(plans_by_id: dict[str, dict[str, Any]]) -> list[dict[str, Any
                     if isinstance(m, dict)
                 ),
                 "kpis": "؛ ".join(
-                    f"{k.get('metric_ar', '')}: {k.get('baseline', '')} ← {k.get('target', '')}"
+                    f"{k.get('metric_ar', '')}: الحالي {k.get('baseline', '')}، المستهدف {k.get('target', '')}"
                     for k in kpis
                     if isinstance(k, dict)
                 ),

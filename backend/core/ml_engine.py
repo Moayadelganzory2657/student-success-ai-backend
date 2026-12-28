@@ -1051,8 +1051,8 @@ def compute_local_attributions(
         coefs = np.asarray(clf.coef_[0], dtype=float)
         trans_contribs = X_trans * coefs[None, :]
         base_value = float(clf.intercept_[0])
-        unit_label = "مساهمة في لوغاريتم الأرجحية (β·z)"
-        method_label = "إسناد دقيق للانحدار اللوجستي (β·z)"
+        unit_label = "مساهمة في لوغاريتم الأرجحية (معامل الانحدار × القيمة المعيارية)"
+        method_label = "إسناد دقيق للانحدار اللوجستي (معامل الانحدار × القيمة المعيارية)"
     elif clf_name in ("RandomForestClassifier", "DecisionTreeClassifier", "ExtraTreesClassifier"):
         estimators = clf.estimators_ if hasattr(clf, "estimators_") else [clf]
         base_vals = []
@@ -1072,7 +1072,7 @@ def compute_local_attributions(
                     np.add.at(trans_contribs[i], t.feature[parents], node_p[children] - node_p[parents])
         trans_contribs /= max(len(estimators), 1)
         base_value = float(np.mean(base_vals)) if base_vals else 0.5
-        unit_label = "مساهمة في الاحتمال (ΔP عبر مسار الشجرة)"
+        unit_label = "مساهمة في الاحتمال (تغيّر الاحتمال عبر مسار الشجرة)"
         method_label = f"إسناد دقيق عبر مسار القرار ({clf_name}) بمتوسط {len(estimators)} شجرة"
     else:
         baseline = np.median(X_trans, axis=0)
@@ -1083,7 +1083,7 @@ def compute_local_attributions(
             X_pert[:, j] = baseline[j]
             pert_probs = clf.predict_proba(X_pert)[:, 1]
             trans_contribs[:, j] = base_probs - pert_probs
-        unit_label = "تغيّر الاحتمال (ΔP)"
+        unit_label = "تغيّر الاحتمال"
         method_label = f"إسناد بالاضطراب داخل النموذج ({clf_name})"
 
     orig_contribs = np.zeros((n_rows, n_orig), dtype=float)
@@ -1115,8 +1115,8 @@ def format_top_drivers(
             continue
         raw_v = row.get(feat, None)
         raw_str = "—" if raw_v is None or pd.isna(raw_v) else category_value_label_ar(feat, raw_v)
-        sign_tag = "↑" if val > 0 else "↓"
-        parts.append(f"{FEATURE_LABELS_AR.get(feat, feat)}={raw_str} ({sign_tag}{val:+.2f})")
+        sign_tag = "يرفع المؤشر" if val > 0 else "يخفض المؤشر"
+        parts.append(f"{FEATURE_LABELS_AR.get(feat, feat)}={raw_str} ({sign_tag} {val:+.2f})")
     return " | ".join(parts) if parts else "ملف متوازن"
 
 

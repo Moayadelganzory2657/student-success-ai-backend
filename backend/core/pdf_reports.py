@@ -737,6 +737,59 @@ def data_quality_report(records: list[dict[str, Any]]) -> dict[str, Any]:
 
 _RESHAPER = None
 
+# Cairo (body) and Tajawal-Bold (headings) have no glyphs for arrows,
+# Greek Δ/β, emoji or most symbols — reportlab renders .notdef boxes.
+# Verified against both fonts' cmaps (2026-12-28): supported non-Arabic
+# symbols are only the set below. Every PDF string passes _shape, so
+# sanitising here also covers dynamic text (Gemini output, teacher
+# notes, sheet driver strings) that no source fix can enumerate.
+_PDF_SYMBOL_REPLACEMENTS = {
+    "↑": "يرفع المؤشر ",
+    "↓": "يخفض المؤشر ",
+    "←": "،",
+    "→": "إلى",
+    "↔": "مقابل",
+    "▲": "يرتفع",
+    "▼": "ينخفض",
+    "Δ": "الفرق ",
+    "β": "بيتا ",
+    "✓": "تم",
+    "✔": "تم",
+    "⚠": "تنبيه:",
+    "：": ":",
+    "🔴": "",
+    "🟡": "",
+    "🟢": "",
+    "★": "",
+    "☆": "",
+    "●": "",
+    "○": "",
+    "■": "",
+    "□": "",
+}
+_PDF_SUPPORTED_SYMBOLS = set(
+    "¡¢£¤¥¦§¨©ª«¬®¯°±²³´µ¶·¸¹º»¼½¾¿×÷"
+    "–—‘’‚“”„†‡•…‰‹›⁄€™Ω∂∆∏∑−√∞∫≈≠≤≥٪"
+)
+
+
+def _sanitize_pdf_text(text: str) -> str:
+    """Replace/drop characters Cairo+Tajawal cannot render (boxes)."""
+    out = []
+    for ch in str(text):
+        if ch in _PDF_SYMBOL_REPLACEMENTS:
+            out.append(_PDF_SYMBOL_REPLACEMENTS[ch])
+        elif (
+            ord(ch) < 128
+            or 0x0600 <= ord(ch) <= 0x06FF  # Arabic
+            or 0x00C0 <= ord(ch) <= 0x00FF  # Latin-1 letters
+            or ch in _PDF_SUPPORTED_SYMBOLS
+        ):
+            out.append(ch)
+        else:  # emoji / unsupported symbol from dynamic text
+            out.append(" ")
+    return " ".join("".join(out).split()) if "\n" not in str(text) else "".join(out)
+
 
 def _shape(text: str) -> str:
     # Cairo/Tajawal ship no isolated presentation-form glyphs (U+FE80…),
@@ -752,7 +805,7 @@ def _shape(text: str) -> str:
         )
     from bidi.algorithm import get_display
 
-    return get_display(_RESHAPER.reshape(str(text)))
+    return get_display(_RESHAPER.reshape(_sanitize_pdf_text(text)))
 
 
 def _pil_text(text: str) -> str:
@@ -762,7 +815,7 @@ def _pil_text(text: str) -> str:
         from PIL import features
 
         if features.check("raqm"):
-            return str(text)
+            return _sanitize_pdf_text(text)
     except Exception:
         pass
     return _shape(text)

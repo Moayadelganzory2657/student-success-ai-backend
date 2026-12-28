@@ -467,7 +467,7 @@ def _build_local_fallback_sections(
     driver_lines = []
     for snap in snaps:
         d_txt = "، ".join(
-            f"{d['label_ar']} ({category_value_label_ar(d.get('feature', ''), d['raw_value'])} ← {d['contribution']:+.3f})"
+            f"{d['label_ar']} ({category_value_label_ar(d.get('feature', ''), d['raw_value'])}، مساهمة {d['contribution']:+.3f})"
             for d in snap["top_drivers"][:3]
         )
         note_line = (
@@ -523,7 +523,7 @@ def _build_local_fallback_sections(
             for w in plan["weekly_milestones"]
         )
         kpis_txt = "\n".join(
-            f"  - {k['metric_ar']}: الحالي `{k['baseline']}` ← المستهدف `{k['target']}`"
+            f"  - {k['metric_ar']}: الحالي `{k['baseline']}`، المستهدف `{k['target']}`"
             for k in plan["measurable_kpis"]
         )
         plan_blocks.append(
@@ -541,9 +541,9 @@ def _build_local_fallback_sections(
     sec_course = (
         f"### 6. الربط بمحتوى المقرر الأكاديمي ({ca.get('course_name', '')} — {ca.get('instructor', '')})\n"
         "- **دورة الذكاء الاصطناعي الوكيلي التعلّمي:** "
-        "1) الإدراك والذاكرة المحدودة ← "
-        "2) وحدة التخطيط والمنفعة بعتبات 0.35/0.65 ← "
-        "3) وحدة التنفيذ والتقارير والمزامنة ← "
+        1) الإدراك والذاكرة المحدودة، "
+        2) وحدة التخطيط والمنفعة بعتبات 0.35/0.65، "
+        3) وحدة التنفيذ والتقارير والمزامنة، "
         "4) وحدة التعلّم والتأمل والرقابة البشرية."
     )
 
