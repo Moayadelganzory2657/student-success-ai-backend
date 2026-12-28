@@ -735,11 +735,24 @@ def data_quality_report(records: list[dict[str, Any]]) -> dict[str, Any]:
 # ------------------------------------------------------------------- PDF --
 
 
+_RESHAPER = None
+
+
 def _shape(text: str) -> str:
-    import arabic_reshaper
+    # Cairo/Tajawal ship no isolated presentation-form glyphs (U+FE80…),
+    # which arabic-reshaper emits by default at word ends — reportlab then
+    # renders .notdef boxes. Emit the base letter instead of the isolated
+    # form; both brand fonts (and Plex) cover the base codepoints.
+    global _RESHAPER
+    if _RESHAPER is None:
+        import arabic_reshaper
+
+        _RESHAPER = arabic_reshaper.ArabicReshaper(
+            configuration={"use_unshaped_instead_of_isolated": True}
+        )
     from bidi.algorithm import get_display
 
-    return get_display(arabic_reshaper.reshape(str(text)))
+    return get_display(_RESHAPER.reshape(str(text)))
 
 
 def _pil_text(text: str) -> str:
