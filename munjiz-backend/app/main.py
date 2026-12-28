@@ -26,7 +26,8 @@ import httpx
 from fastapi import Body, Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse, Response
+from fastapi.responses import (JSONResponse, PlainTextResponse, RedirectResponse,
+                               Response)
 from pydantic import BaseModel, Field
 
 from app.auth import (Principal, TokenError, is_placeholder_email,
@@ -39,6 +40,7 @@ from app.commitments import (annotate_drafts, classification_summary,
 from app.config import CORS_ORIGIN_REGEX, Settings
 from app.exports import abstract_payload, publication_xlsx
 from app.extractor import analyze_transcript, normalize_priority
+from app.gate import COOKIE_NAME, gate_response, serve_app, session_claims
 from app.google_wave3 import register_wave3
 from app.intelligence import (backup_export, backup_import, calendar_ics,
                               data_quality_payload, evaluation_payload,
@@ -373,7 +375,7 @@ def create_app(settings: Settings | None = None,
         if not settings.auth_enabled:
             return Principal.demo()
         header = request.headers.get("authorization", "")
-        token = header[7:].strip() if header.lower().startswith("bearer ") else ""
+        token = header[7:].strip() if header.lower().startswith("bearer ") else "" or request.cookies.get(COOKIE_NAME, "")
         if not token:
             raise ApiError(401, "Missing bearer token.",
                            "سجّل الدخول أولًا للمتابعة.", "UNAUTHORIZED")
@@ -441,10 +443,27 @@ def create_app(settings: Settings | None = None,
         }
 
     @app.get("/")
-    async def root() -> dict[str, Any]:
-        return {"service": "munjiz", "name_ar": "مُنجِز",
-                "tagline_ar": "نظام إدارة الالتزامات والقرارات",
-                "health": "/api/v1/health"}
+    async def root(request: Request) -> Response:
+        # Private gate: public link shows only a generic closed page.
+        if settings.auth_enabled and session_claims(request, settings.APP_SECRET):
+            return RedirectResponse("/app", status_code=303)
+        return gate_response()
+
+    @app.get("/app")
+    async def app_index(request: Request) -> Response:
+        return serve_app(request, settings.APP_SECRET, settings.auth_enabled)
+
+    @app.get("/app/{subpath:path}")
+    async def app_assets(request: Request, subpath: str) -> Response:
+        return serve_app(request, settings.APP_SECRET,
+                         settings.auth_enabled, subpath)
+
+    @app.post("/api/v1/auth/logout")
+    async def logout() -> JSONResponse:
+        resp = JSONResponse({"ok": True, "message_ar": "تم تسجيل الخروج."})
+        resp.delete_cookie(COOKIE_NAME, path="/", httponly=True,
+                           secure=True, samesite="lax")
+        return resp
 
     # ----------------------------------------------------------------- auth
     @app.post("/api/v1/auth/request-code")
@@ -566,7 +585,10 @@ def create_app(settings: Settings | None = None,
                             name=name, environment=environment)
         user = Principal(email=email, name=name, role=role, environment=environment)
         audit(user, "تسجيل دخول", email, f"الدور: {role_label_ar(role)}")
-        return {"token": token, "user": user.public_user()}
+        resp = JSONResponse({"token": token, "user": user.public_user()})
+        resp.set_cookie(COOKIE_NAME, token, max_age=12 * 60 * 60, path="/",
+                        httponly=True, secure=True, samesite="lax")
+        return resp
 
     # ------------------------------------------------------------ dashboard
     @app.get("/api/v1/dashboard")

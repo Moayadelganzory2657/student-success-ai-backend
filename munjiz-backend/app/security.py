@@ -32,6 +32,7 @@ _EXEMPT_WRITE_PATHS = {
     "/api/v1/health",
     "/api/v1/auth/request-code",
     "/api/v1/auth/verify-code",
+    "/api/v1/auth/logout",
     # Meta calls the WhatsApp webhook without our API key; it is guarded
     # by the verify token (GET) and X-Hub-Signature-256 HMAC (POST).
     "/api/v1/whatsapp/webhook",
@@ -113,8 +114,10 @@ class SecurityMiddleware(BaseHTTPMiddleware):
                 provided = request.headers.get("x-api-key", "")
                 bearer = request.headers.get("authorization", "")
                 has_bearer = (self._settings.auth_enabled
-                              and bearer.lower().startswith("bearer ")
-                              and bool(bearer[7:].strip()))
+                              and ((bearer.lower().startswith("bearer ")
+                                    and bool(bearer[7:].strip()))
+                                   or bool(request.cookies.get(
+                                       "munjiz_session", "").strip())))
                 if not has_bearer and (not provided
                                        or not hmac.compare_digest(provided, api_key)):
                     return error_response(401, "Missing or invalid X-API-Key header.",
