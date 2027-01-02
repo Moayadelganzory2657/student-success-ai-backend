@@ -400,6 +400,14 @@ class AppsScriptTransport:
         data = self._post("get_audit", limit=limit)
         return data.get("entries") or []
 
+    def clear_audit(self) -> dict[str, Any]:
+        """Clear all سجل_التدقيق data rows (header kept) via Apps Script.
+
+        Owner-ordered reset of the demo project's activity log only; the
+        script touches no other tab and returns the exact cleared count.
+        """
+        return self._post("clear_audit")
+
 
 def _plan_payloads(plans_by_id: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     """Flatten improvement plans into the Code.gs upsertPlans_ row shape."""

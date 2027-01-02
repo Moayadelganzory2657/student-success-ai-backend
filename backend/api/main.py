@@ -4274,6 +4274,39 @@ def get_audit_log(
     return {"entries": normalized, "count": len(normalized)}
 
 
+@router.post("/audit/reset", tags=["Academic Quality"])
+def reset_audit_log(
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Reset سجل_التدقيق to empty. Admin only, owner-ordered.
+
+    Backup counts first (entries visible before, capped at the 1000-row
+    get_audit limit; the script returns the exact cleared row count),
+    then clear, then verify empty. Deliberately writes NO audit entry
+    afterwards, so the log stays at zero. No other tab/data is touched.
+    """
+    _require_admin(principal)
+    transport = _require_transport()
+    try:
+        before = transport.get_audit(1000)
+        result = transport.clear_audit()
+        after = transport.get_audit(1000)
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+    cleared = result.get("cleared")
+    return {
+        "reset": True,
+        "backup_counts": {
+            "entries_before_visible": len(before),
+            "entries_before_capped_at_1000": len(before) >= 1000,
+        },
+        "cleared": int(cleared) if isinstance(cleared, (int, float)) else None,
+        "entries_after": len(after),
+        "verified_empty": len(after) == 0,
+        "message_ar": "تم تصفير سجل النشاط؛ لا توجد أي سجلات الآن.",
+    }
+
+
 # --------------------------------------------------------------------------
 # Automation (الأتمتة): pipelines + human-approval queue.
 #
