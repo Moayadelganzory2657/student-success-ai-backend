@@ -20,7 +20,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.exceptions import RequestValidationError
-from pydantic import Field
+from pydantic import BaseModel, Field
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
@@ -123,6 +123,19 @@ from backend.core.academic_analytics import (
 from backend.core.publication import publication_export, research_abstract
 from backend.core.user_manual import render_user_manual_pdf
 from backend.core.audit import audit_log
+from backend.core import automation as automation_core
+from backend.core.automation import (
+    APPROVAL_STATUSES,
+    EPHEMERAL_NOTICE_AR,
+    PIPELINE_IDS,
+    ApprovalAlreadyDecided,
+    ApprovalNotFound,
+    approvals_queue,
+    build_status as build_automation_status,
+    get_pipeline,
+    run_log as automation_run_log,
+    suggest_interventions,
+)
 from backend.core.grade_validation import previous_month, validate_grade_entry
 from backend.core.result_extraction import (
     ALLOWED_MIME_TYPES,
@@ -2894,6 +2907,250 @@ def get_subject_grades(
 
 
 # --------------------------------------------------------------------------
+# Student archive (أرشيف الطالب): aggregated monthly reports + interventions
+# + notes + subject grades + audit, in one RBAC-scoped view
+# --------------------------------------------------------------------------
+
+_ARCHIVE_STAFF_ROLES = ("admin", "counselor", "teacher")
+
+
+def _archive_month(value: object) -> str:
+    match = re.search(r"(\d{4})-(0[1-9]|1[0-2])", str(value or ""))
+    return f"{match.group(1)}-{match.group(2)}" if match else str(value or "").strip()
+
+
+def _archive_meta(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return dict(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except (ValueError, TypeError):
+            return {}
+        return dict(parsed) if isinstance(parsed, dict) else {}
+    return {}
+
+
+def _archive_items(data: Any, *keys: str) -> list[dict[str, Any]]:
+    """Webhook payload -> list of dict rows (tolerates a bare list too)."""
+    rows: list[Any] = []
+    if isinstance(data, list):
+        rows = data
+    elif isinstance(data, dict):
+        rows = _webhook_list(data, *keys)
+    return [r for r in rows if isinstance(r, dict)]
+
+
+def _archive_belongs(item: dict[str, Any], student_id: str) -> bool:
+    """Defense in depth: drop rows explicitly attributed to another student
+    (unattributed rows came from a student-scoped webhook fetch)."""
+    owner = str(item.get("student_id") or "").strip()
+    return not owner or owner == student_id
+
+
+def _archive_section(raw: dict[str, Any], student_id: str) -> dict[str, Any]:
+    section = dict(raw)
+    meta = _archive_meta(raw.get("meta"))
+    pdf_url = str(
+        raw.get("pdf_url") or raw.get("pdf_report_url") or raw.get("تقرير_PDF")
+        or meta.get("pdf_url") or meta.get("pdf_report_url") or ""
+    ).strip()
+    if pdf_url:
+        meta.setdefault("pdf_url", pdf_url)
+    try:
+        risk_percent: float | None = float(raw.get("risk_percent"))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        risk_percent = None
+    risk_level = str(raw.get("risk_level") or "").strip()
+    section.update(
+        student_id=student_id,
+        month=_archive_month(raw.get("month")),
+        generated_at=str(raw.get("generated_at") or ""),
+        risk_level=risk_level,
+        risk_level_ar=risk_label_ar(risk_level) if risk_level else "",
+        risk_percent=risk_percent,
+        report_text=str(raw.get("report_text") or raw.get("text") or ""),
+        meta=meta,
+        pdf_url=pdf_url,
+    )
+    return section
+
+
+def _archive_error(exc: Exception) -> str:
+    if isinstance(exc, GoogleSheetsError):
+        return exc.message_ar or exc.message
+    return "تعذّر تحميل هذا الجزء من الأرشيف حاليًا."
+
+
+@router.get("/students/{student_id}/archive", tags=["Student Archive"])
+def get_student_archive(
+    student_id: str, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
+    """أرشيف الطالب: monthly report sections, interventions, notes (action
+    contains «ملاحظة»), subject grades for all months, risk history and —
+    staff only — audit entries mentioning this student. Parent: own child
+    only; teacher: own class only (403 otherwise, fail closed, checked
+    before any source is read). A failing source degrades to an ``errors``
+    entry instead of failing the whole archive."""
+    sid = student_id.strip()
+    transport = _require_transport()
+    _scope_student_list(principal, sid, transport)  # RBAC gate (403)
+    errors: dict[str, str] = {}
+
+    sections: list[dict[str, Any]] = []
+    try:
+        by_month: dict[str, dict[str, Any]] = {}
+        unkeyed: list[dict[str, Any]] = []
+        for raw in _archive_items(
+            transport.get_report_sections(sid), "sections", "items", "records"
+        ):
+            if not _archive_belongs(raw, sid):
+                continue
+            section = _archive_section(raw, sid)
+            if section["month"]:
+                by_month[section["month"]] = section  # latest wins per month
+            else:
+                unkeyed.append(section)
+        sections = [by_month[m] for m in sorted(by_month)] + unkeyed
+    except Exception as exc:  # partial failure: keep the rest of the archive
+        errors["report_sections"] = _archive_error(exc)
+
+    interventions: list[dict[str, Any]] = []
+    try:
+        interventions = [
+            i for i in _archive_items(
+                transport.list_interventions(sid),
+                "interventions", "items", "records",
+            )
+            if _archive_belongs(i, sid)
+        ]
+    except Exception as exc:
+        errors["interventions"] = _archive_error(exc)
+
+    grades: list[dict[str, Any]] = []
+    try:
+        grades = [
+            g for g in _archive_items(
+                transport.get_subject_grades(sid, ""),
+                "grades", "subject_grades", "items", "records", "rows",
+            )
+            if _archive_belongs(g, sid)
+        ]
+        grades.sort(key=lambda g: (_archive_month(g.get("month")),
+                                   str(g.get("subject") or "")))
+    except Exception as exc:
+        errors["subject_grades"] = _archive_error(exc)
+
+    # Audit rows carry staff emails: staff roles only; a parent archive
+    # never even reads them.
+    audit_entries: list[dict[str, Any]] = []
+    if principal.auth_method == "none" or principal.role in _ARCHIVE_STAFF_ROLES:
+        try:
+            for entry in _archive_items(
+                transport.get_audit(1000), "entries", "items", "records"
+            ):
+                normalized = {
+                    "time": str(entry.get("time") or entry.get("الوقت") or ""),
+                    "actor": str(entry.get("actor") or entry.get("البريد") or ""),
+                    "role": str(entry.get("role") or entry.get("الدور") or ""),
+                    "action": str(entry.get("action") or entry.get("الإجراء") or ""),
+                    "target": str(entry.get("target") or entry.get("الهدف") or ""),
+                    "details": str(
+                        entry.get("details") or entry.get("التفاصيل") or ""
+                    ),
+                }
+                if sid in normalized["target"] or sid in normalized["details"]:
+                    audit_entries.append(normalized)
+        except Exception as exc:
+            errors["audit"] = _archive_error(exc)
+
+    notes = [
+        i for i in interventions if "ملاحظة" in str(i.get("action") or "")
+    ]
+    risk_history = [
+        {
+            "month": s["month"],
+            "risk_level": s["risk_level"],
+            "risk_level_ar": s["risk_level_ar"],
+            "risk_percent": s["risk_percent"],
+            "generated_at": s["generated_at"],
+        }
+        for s in sections if s["month"]
+    ]
+    return {
+        "student_id": sid,
+        "report_sections": sections,
+        "interventions": interventions,
+        "notes": notes,
+        "subject_grades": grades,
+        "audit_entries": audit_entries,
+        "audit": audit_entries,
+        "risk_history": risk_history,
+        "counts": {
+            "report_sections": len(sections),
+            "interventions": len(interventions),
+            "notes": len(notes),
+            "subject_grades": len(grades),
+            "audit_entries": len(audit_entries),
+            "months": len(risk_history),
+        },
+        "errors": errors,
+    }
+
+
+class StudentNoteCreateRequest(BaseModel):
+    """Staff note on one student (stored as an intervention, action ملاحظة)."""
+
+    text: str = Field(min_length=1, max_length=2000)
+
+
+@router.post("/students/{student_id}/notes", tags=["Student Archive"])
+def create_student_note(
+    student_id: str,
+    req: StudentNoteCreateRequest,
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Add a staff note (admin/counselor/teacher; teacher: own class only).
+    Stored via add_intervention with action «ملاحظة» so it appears in the
+    archive's notes; audit-logged by length only, never the note text."""
+    _require_roles(principal, _ARCHIVE_STAFF_ROLES)
+    sid = student_id.strip()
+    text = req.text.strip()
+    if not text:
+        raise APIError(
+            status_code=422,
+            detail="Note text must not be empty.",
+            error_code="EMPTY_NOTE",
+            message_ar="نص الملاحظة فارغ؛ اكتب الملاحظة أولًا.",
+        )
+    transport = _require_transport()
+    _require_teacher_owns_student(principal, transport, sid)
+    payload = {
+        "student_id": sid,
+        "action": "ملاحظة",
+        "result": "",
+        "notes": text,
+        "created_by": principal.email,
+        "created_by_role": principal.role,
+    }
+    try:
+        data = transport.add_intervention(payload)
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR",
+                       exc.message_ar) from exc
+    audit_log(
+        principal=principal, action="إضافة ملاحظة على طالب",
+        target=sid, details=f"طول الملاحظة: {len(text)} حرف",
+        transport=transport,
+    )
+    return {
+        **_webhook_payload(data),
+        "student_id": sid,
+        "note": {**payload, "text": text},
+    }
+
+
+# --------------------------------------------------------------------------
 # Academic-quality upgrades: evaluation / explain / fairness / impact /
 # research export / audit log (computation in core/academic_analytics.py)
 # --------------------------------------------------------------------------
@@ -3182,6 +3439,556 @@ def get_audit_log(
             }
         )
     return {"entries": normalized, "count": len(normalized)}
+
+
+# --------------------------------------------------------------------------
+# Automation (الأتمتة): pipelines + human-approval queue.
+#
+# Moayad's directive: full AI automation instead of manual work, secure
+# and organized, human confirms sensitive actions. Safe pipelines execute
+# directly; sensitive outcomes (intervention suggestions, monthly
+# reports/emails) only create approval items — nothing sensitive is ever
+# auto-applied. Admin/counselor only (403 teacher/parent, 401 unauth via
+# require_auth). Queue + run log are in-memory/ephemeral (disclosed in
+# every response; see backend/core/automation.py); the durable record is
+# the audit log — every run and every decide/apply outcome is audited.
+# Schedules are definitions for an external cron; no in-process scheduler.
+# --------------------------------------------------------------------------
+
+
+class AutomationRunRequest(BaseModel):
+    pipeline: str = Field(min_length=1, max_length=64)
+    month: str | None = Field(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
+    horizon: HorizonType = "early"
+    # Cap on approval items created per risk scan (highest risk first).
+    limit: int = Field(default=25, ge=1, le=50)
+
+
+class AutomationDecideRequest(BaseModel):
+    approve: bool
+    note: str = Field(default="", max_length=500)
+
+
+def _require_automation(principal: Principal) -> None:
+    """Automation is admin/counselor only (teacher/parent -> 403)."""
+    _require_roles(principal, ("admin", "counselor"))
+
+
+def _automation_transport() -> AppsScriptTransport | None:
+    return AppsScriptTransport.from_settings()
+
+
+def _record_automation_run(
+    principal: Principal,
+    pipeline: str,
+    *,
+    status: str,
+    summary_ar: str,
+    details: dict[str, Any] | None = None,
+    transport: AppsScriptTransport | None = None,
+) -> dict[str, Any]:
+    """Record the run in the in-memory log AND the durable audit log."""
+    entry = automation_run_log.record({
+        "pipeline": pipeline,
+        "status": status,
+        "actor": principal.email,
+        "summary_ar": summary_ar,
+        "details": details or {},
+    })
+    definition = get_pipeline(pipeline) or {}
+    audit_log(
+        principal=principal,
+        action=f"تشغيل أتمتة: {definition.get('name_ar', pipeline)}",
+        target=pipeline,
+        details=summary_ar,
+        transport=transport,
+    )
+    return entry
+
+
+_AUTOMATION_FACTOR_FIELDS = (
+    "absences", "failures", "studytime", "G1", "G2", "health", "famrel",
+    "goout", "traveltime", "internet", "schoolsup", "famsup",
+)
+
+
+def _automation_score_cohort(
+    transport: AppsScriptTransport | None, horizon: HorizonType
+) -> tuple[list[dict[str, Any]], str]:
+    """Score the sheet cohort via the existing engine paths; when no
+    Sheets transport is configured, score the sample cohort and say so
+    (``source='sample_cohort'``) instead of pretending it is live data.
+    A configured-but-failing sheet raises — never a silent sample swap.
+    Returns rows sorted by risk desc: student_id/risk_level/
+    risk_percent/factors (IDs only, no names)."""
+    if transport is not None:
+        try:
+            records = transport.read_records("", "الطلاب")
+        except GoogleSheetsError as exc:
+            raise APIError(exc.status_code, exc.message, "SHEETS_ERROR",
+                           exc.message_ar) from exc
+        clean_records = [
+            {k: v for k, v in r.items()
+             if k not in ("sync_status", "updated_at", "تقرير_PDF",
+                          "pdf_report_url", "الاسم", "الفصل", "صورة_الطالب",
+                          "موافقة_الصورة", "name", "class_name")}
+            for r in records[:500]
+        ]
+        if not clean_records:
+            raise APIError(404, "No students found.", "NO_STUDENTS",
+                           "لا يوجد طلاب في جدول البيانات.")
+        try:
+            norm_df = normalize_batch_payload(clean_records, horizon=horizon)
+        except ValueError as exc:
+            raise APIError(
+                422, f"Invalid student records: {exc}",
+                "INVALID_STUDENT_PAYLOAD",
+                "بيانات الطلاب في جدول البيانات غير صالحة.",
+            ) from exc
+        source = "google_sheets"
+    else:
+        raw_df = load_default_data()
+        norm_df = raw_df.drop(columns=["G3", "at_risk"], errors="ignore")
+        if horizon == "early":
+            norm_df = norm_df.drop(columns=["G2"], errors="ignore")
+        source = "sample_cohort"
+    model, active_info, _ = get_model_and_info(horizon)
+    scored = score_dataframe(norm_df, model, active_info["features_used"])
+    rows: list[dict[str, Any]] = []
+    for _, row in scored.iterrows():
+        factors: dict[str, Any] = {}
+        for field in _AUTOMATION_FACTOR_FIELDS:
+            if field not in scored.columns:
+                continue
+            value = row.get(field)
+            if value is None or (not isinstance(value, str) and pd.isna(value)):
+                continue
+            factors[field] = (
+                value if isinstance(value, str) else _safe_opt_float(value)
+            )
+        rows.append({
+            "student_id": str(row["student_id"]),
+            "risk_level": str(row["risk_level"]),
+            "risk_percent": float(row["risk_percent"]),
+            "factors": factors,
+        })
+    rows.sort(key=lambda r: r["risk_percent"], reverse=True)
+    return rows, source
+
+
+def _automation_risk_scan(
+    principal: Principal,
+    req: AutomationRunRequest,
+    transport: AppsScriptTransport | None,
+) -> tuple[dict[str, Any], str]:
+    """Score cohort; create (deduped) approval items with intervention
+    suggestions for High/Medium students. Never auto-applies."""
+    rows, source = _automation_score_cohort(transport, req.horizon)
+    counts = {
+        level: sum(1 for r in rows if r["risk_level"] == level)
+        for level in ("High", "Medium", "Low")
+    }
+    created_ids: list[str] = []
+    deduped = 0
+    candidates = [r for r in rows if r["risk_level"] in ("High", "Medium")]
+    for row in candidates[: req.limit]:
+        suggestions = suggest_interventions(row["risk_level"], row["factors"])
+        if not suggestions:
+            continue
+        primary = suggestions[0]
+        item, created = approvals_queue.add(
+            kind="intervention_suggestion",
+            pipeline=req.pipeline,
+            title_ar=(
+                f"مقترح تدخل للطالب {row['student_id']} — خطورة "
+                f"{risk_label_ar(row['risk_level'])} ({row['risk_percent']:.0f}٪)"
+            ),
+            payload={
+                "student_id": row["student_id"],
+                "risk_level": row["risk_level"],
+                "risk_level_ar": risk_label_ar(row["risk_level"]),
+                "risk_percent": row["risk_percent"],
+                "horizon": req.horizon,
+                "source": source,
+                "suggestions": suggestions,
+                "primary_action_ar": primary["action_ar"],
+                "priority": primary["priority"],
+                "priority_ar": primary["priority_ar"],
+                "due_days": primary["due_days"],
+            },
+            dedupe_key=f"intervention:{row['student_id']}:{row['risk_level']}",
+            actor=principal.email,
+            role=principal.role,
+        )
+        if created:
+            created_ids.append(item["id"])
+        else:
+            deduped += 1
+    source_ar = "جدول البيانات" if source == "google_sheets" else "بيانات العينة (لا توجد مزامنة مضبوطة)"
+    summary_ar = (
+        f"فُحص {len(rows)} طالبًا من {source_ar}: خطورة عالية {counts['High']}، "
+        f"متوسطة {counts['Medium']}، منخفضة {counts['Low']}؛ أُنشئ "
+        f"{len(created_ids)} طلب اعتماد تدخل"
+        + (f"، و{deduped} موجود مسبقًا بانتظار الاعتماد" if deduped else "")
+        + ". لم يُطبق أي تدخل تلقائيًا."
+    )
+    result = {
+        "pipeline": req.pipeline,
+        "status": "completed",
+        "source": source,
+        "horizon": req.horizon,
+        "total_students": len(rows),
+        "high_risk_count": counts["High"],
+        "medium_risk_count": counts["Medium"],
+        "low_risk_count": counts["Low"],
+        "approvals_created": len(created_ids),
+        "approvals_deduped": deduped,
+        "approval_ids": created_ids,
+        "auto_applied": False,
+        "message_ar": summary_ar,
+        "ephemeral_notice_ar": EPHEMERAL_NOTICE_AR,
+    }
+    return result, summary_ar
+
+
+def _execute_automation_pipeline(
+    principal: Principal, req: AutomationRunRequest
+) -> tuple[dict[str, Any], str, AppsScriptTransport | None]:
+    """Dispatch one pipeline run. Returns (result, summary_ar, transport)."""
+    transport = _automation_transport()
+    pipeline = req.pipeline
+
+    if pipeline == "ai_ingestion":
+        # Status only: extraction needs a human-uploaded file and human
+        # confirmation before the verified grade-entry save.
+        gemini_present = bool(get_settings().GEMINI_API_KEY.strip())
+        summary_ar = (
+            "استيعاب النتائج بالذكاء الاصطناعي جاهز: ارفع كشف النتيجة إلى "
+            "نقطة الاستخراج، وراجع الحقول المستخرجة وأكّدها قبل الحفظ."
+            if gemini_present else
+            "مفتاح Gemini غير مضبوط على الخادم؛ استيعاب النتائج بالذكاء "
+            "الاصطناعي غير متاح حتى ضبطه."
+        )
+        return {
+            "pipeline": pipeline,
+            "status": "ready" if gemini_present else "not_configured",
+            "gemini_key_present": gemini_present,
+            "extract_endpoint": "/api/v1/entry/extract-result",
+            "extract_method": "POST",
+            "human_confirmation_required": True,
+            "approvals_created": 0,
+            "auto_applied": False,
+            "message_ar": summary_ar,
+        }, summary_ar, transport
+
+    if pipeline == "access_sync":
+        if transport is None:
+            raise APIError(
+                503, "Apps Script webhook is not configured on the server.",
+                "SHEETS_WEBHOOK_NOT_CONFIGURED",
+                "رابط مزامنة جداول البيانات غير مضبوط على الخادم.",
+            )
+        try:
+            raw = transport.sync_contacts_access()
+        except GoogleSheetsError as exc:
+            raise APIError(exc.status_code, exc.message, "SHEETS_ERROR",
+                           exc.message_ar) from exc
+        result = _webhook_payload(raw) if isinstance(raw, dict) else {"result": raw}
+        summary_ar = (
+            f"مزامنة صلاحيات جهات الاتصال: ممنوحة {result.get('granted', 0)}، "
+            f"مسحوبة {result.get('revoked', 0)}، "
+            f"متخطاة {len(result.get('skipped') or [])}."
+        )
+        return {
+            "pipeline": pipeline, "status": "completed",
+            "approvals_created": 0, "auto_applied": True,
+            "result": result, "message_ar": summary_ar,
+        }, summary_ar, transport
+
+    if pipeline in ("risk_scan", "intervention_suggestions"):
+        result, summary_ar = _automation_risk_scan(principal, req, transport)
+        return result, summary_ar, transport
+
+    if pipeline == "data_quality":
+        if transport is not None:
+            try:
+                records = transport.read_records("", "الطلاب")
+            except GoogleSheetsError as exc:
+                raise APIError(exc.status_code, exc.message, "SHEETS_ERROR",
+                               exc.message_ar) from exc
+            source = "google_sheets"
+        else:
+            sample = load_default_data().drop(
+                columns=["G3", "at_risk"], errors="ignore")
+            records = [
+                {k: (None if pd.isna(v) else v) for k, v in row.items()}
+                for row in sample.head(1000).to_dict(orient="records")
+            ]
+            source = "sample_cohort"
+        report = data_quality_report(records[:1000])
+        summary_ar = report["summary_ar"] + (
+            "" if source == "google_sheets"
+            else " (فحص على بيانات العينة لعدم ضبط مزامنة جداول البيانات.)"
+        )
+        return {
+            "pipeline": pipeline, "status": "completed", "source": source,
+            "approvals_created": 0, "auto_applied": False,
+            "report": report, "message_ar": summary_ar,
+        }, summary_ar, transport
+
+    if pipeline == "monthly_reports":
+        # Sensitive: create the approval item ONLY. No PDFs, no emails
+        # until a human approves (and even then see decide: the monthly
+        # cycle is chunked, so approval marks it ready for manual trigger).
+        month = _validate_month(req.month)
+        item, created = approvals_queue.add(
+            kind="monthly_reports",
+            pipeline=pipeline,
+            title_ar=f"التقارير الشهرية وإيميلات أولياء الأمور — {month}",
+            payload={
+                "month": month,
+                "horizon": req.horizon,
+                "sensitive": True,
+                "sheets_transport_present": transport is not None,
+            },
+            dedupe_key=f"monthly_reports:{month}",
+            actor=principal.email,
+            role=principal.role,
+        )
+        summary_ar = (
+            f"أُنشئ طلب اعتماد للتقارير الشهرية ({month}) بانتظار موافقة "
+            "بشرية؛ لم تُنشأ تقارير ولم تُرسل إيميلات."
+            if created else
+            f"يوجد طلب اعتماد معلّق مسبقًا للتقارير الشهرية ({month})؛ "
+            "لم يُنشأ طلب مكرر ولم يُرسل شيء."
+        )
+        return {
+            "pipeline": pipeline, "status": "approval_requested",
+            "month": month, "approvals_created": 1 if created else 0,
+            "approvals_deduped": 0 if created else 1,
+            "approval_ids": [item["id"]],
+            "auto_applied": False, "message_ar": summary_ar,
+            "ephemeral_notice_ar": EPHEMERAL_NOTICE_AR,
+        }, summary_ar, transport
+
+    raise APIError(  # unreachable: validated by caller
+        422, f"Unknown automation pipeline '{pipeline}'.",
+        "UNKNOWN_PIPELINE", "خط أتمتة غير معروف.",
+    )
+
+
+@router.get("/automation/status", tags=["Automation"])
+def automation_status(
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Pipelines + schedules + configured state (booleans only, never key
+    values), pending approvals count, and recent runs."""
+    _require_automation(principal)
+    return build_automation_status(
+        gemini_key_present=bool(get_settings().GEMINI_API_KEY.strip()),
+        sheets_transport_present=_automation_transport() is not None,
+    )
+
+
+@router.post("/automation/run", tags=["Automation"])
+def automation_run(
+    req: AutomationRunRequest, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
+    """Run one pipeline. Safe pipelines execute; sensitive outcomes only
+    create approval items. Every run (incl. failures) is run-logged and
+    audit-logged."""
+    _require_automation(principal)
+    req = req.model_copy(update={"pipeline": req.pipeline.strip()})
+    if req.pipeline not in PIPELINE_IDS:
+        summary_ar = f"محاولة تشغيل خط أتمتة غير معروف: {req.pipeline}"
+        _record_automation_run(
+            principal, req.pipeline, status="failed", summary_ar=summary_ar)
+        raise APIError(
+            422,
+            f"Unknown automation pipeline '{req.pipeline}'. "
+            f"Valid: {', '.join(PIPELINE_IDS)}",
+            "UNKNOWN_PIPELINE",
+            "خط أتمتة غير معروف؛ اختر من قائمة خطوط الأتمتة المتاحة.",
+        )
+    try:
+        result, summary_ar, transport = _execute_automation_pipeline(
+            principal, req)
+    except APIError as exc:
+        _record_automation_run(
+            principal, req.pipeline, status="failed",
+            summary_ar=f"فشل تشغيل الأتمتة: {exc.message_ar}",
+            details={"error_code": exc.error_code},
+            transport=_automation_transport(),
+        )
+        raise
+    entry = _record_automation_run(
+        principal, req.pipeline, status=result.get("status", "completed"),
+        summary_ar=summary_ar,
+        details={
+            "approvals_created": result.get("approvals_created", 0),
+            "source": result.get("source", ""),
+        },
+        transport=transport,
+    )
+    return {**result, "run_id": entry["id"]}
+
+
+@router.get("/automation/approvals", tags=["Automation"])
+def automation_approvals(
+    status: str | None = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Approval queue (newest first), optionally filtered by status."""
+    _require_automation(principal)
+    if status is not None and status not in APPROVAL_STATUSES:
+        raise APIError(
+            422, f"Unknown approval status '{status}'.",
+            "UNKNOWN_APPROVAL_STATUS", "حالة اعتماد غير معروفة.",
+        )
+    items = approvals_queue.list(status=status, limit=limit)
+    return {
+        "approvals": items,
+        "count": len(items),
+        "pending_count": approvals_queue.pending_count(),
+        "ephemeral": True,
+        "ephemeral_notice_ar": EPHEMERAL_NOTICE_AR,
+    }
+
+
+@router.post("/automation/approvals/{approval_id}/decide", tags=["Automation"])
+def automation_decide(
+    approval_id: str,
+    req: AutomationDecideRequest,
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Human decision on one approval item.
+
+    Approve intervention -> ``transport.add_intervention`` (same payload
+    shape as POST /interventions). Approve monthly reports -> marked
+    ``approved_pending_manual_trigger``: the monthly cycle is chunked
+    (offset/limit<=50, emails on the first chunk), so one approval cannot
+    safely complete the whole cohort in a single request; the operator
+    triggers the chunks via POST /reports/monthly-run. Reject -> nothing
+    is applied. Double-decide -> 409, unknown id -> 404. Every decision
+    and apply outcome is audit-logged.
+    """
+    _require_automation(principal)
+    try:
+        item = approvals_queue.decide(
+            approval_id, approve=req.approve,
+            actor=principal.email, role=principal.role, note=req.note,
+        )
+    except ApprovalNotFound:
+        raise APIError(
+            404, f"Approval '{approval_id}' not found.",
+            "APPROVAL_NOT_FOUND",
+            "طلب الاعتماد غير موجود (قد يكون فُقد بإعادة تشغيل الخادم؛ "
+            "القائمة مؤقتة في الذاكرة).",
+        ) from None
+    except ApprovalAlreadyDecided as exc:
+        raise APIError(
+            409, f"Approval already decided (status={exc}).",
+            "APPROVAL_ALREADY_DECIDED",
+            "تم البت في طلب الاعتماد هذا مسبقًا.",
+        ) from None
+
+    if not req.approve:
+        return {
+            "approval": item, "applied": False,
+            "message_ar": "رُفض طلب الاعتماد؛ لم يُطبق أي إجراء.",
+            "ephemeral_notice_ar": EPHEMERAL_NOTICE_AR,
+        }
+
+    payload = item.get("payload") or {}
+    transport = _automation_transport()
+    if item["kind"] == "intervention_suggestion" and transport is not None:
+        suggestions = payload.get("suggestions") or []
+        action_ar = "؛ ".join(
+            f"{s.get('action_ar', '')} (مهلة {s.get('due_days', '')} أيام)"
+            for s in suggestions[:3] if isinstance(s, dict)
+        ) or str(payload.get("primary_action_ar") or "")
+        intervention = {
+            "student_id": str(payload.get("student_id") or ""),
+            "action": action_ar[:1000],
+            "result": "",
+            "notes": (
+                f"مقترح أتمتة معتمد بشريًا (طلب {item['id']}) — خطورة "
+                f"{payload.get('risk_level_ar', '')} "
+                f"{float(payload.get('risk_percent') or 0):.0f}٪"
+            )[:1000],
+            "created_by": principal.email,
+            "created_by_role": principal.role,
+        }
+        try:
+            data = transport.add_intervention(intervention)
+        except GoogleSheetsError as exc:
+            item = approvals_queue.mark_apply_result(
+                item["id"], status="apply_failed",
+                result={"error": exc.message, "message_ar": exc.message_ar},
+            )
+            audit_log(
+                principal=principal, action="فشل تطبيق اعتماد أتمتة",
+                target=f"{item['pipeline']}/{item['id']}",
+                details=f"تدخل للطالب {intervention['student_id']}: {exc.message_ar}",
+                transport=transport,
+            )
+            return {
+                "approval": item, "applied": False,
+                "message_ar": f"اعتُمد الطلب لكن فشل التطبيق: {exc.message_ar}",
+                "ephemeral_notice_ar": EPHEMERAL_NOTICE_AR,
+            }
+        item = approvals_queue.mark_apply_result(
+            item["id"], status="applied",
+            result=_webhook_payload(data) if isinstance(data, dict) else {},
+        )
+        audit_log(
+            principal=principal, action="تطبيق اعتماد أتمتة",
+            target=f"{item['pipeline']}/{item['id']}",
+            details=f"سُجل تدخل للطالب {intervention['student_id']}",
+            transport=transport,
+        )
+        return {
+            "approval": item, "applied": True,
+            "message_ar": "اعتُمد المقترح وسُجل التدخل بنجاح.",
+            "ephemeral_notice_ar": EPHEMERAL_NOTICE_AR,
+        }
+
+    # Approved but not auto-applied: monthly cycle (chunked, sends email)
+    # or intervention without a Sheets transport, or unknown kind.
+    if item["kind"] == "monthly_reports":
+        month = str(payload.get("month") or "")
+        reason_ar = (
+            "الدورة الشهرية تعمل على دفعات (حتى 50 طالبًا في الطلب، "
+            "والإيميلات في الدفعة الأولى)، فلا يمكن إكمالها بأمان في طلب "
+            "اعتماد واحد؛ شغّل الدفعات تباعًا عبر التشغيل الشهري."
+        )
+        next_step_ar = (
+            f"POST /api/v1/reports/monthly-run للشهر {month} مع "
+            "offset/limit حتى اكتمال جميع الطلاب."
+        )
+    elif transport is None:
+        reason_ar = "رابط مزامنة جداول البيانات غير مضبوط على الخادم."
+        next_step_ar = "اضبط مزامنة جداول البيانات ثم طبّق الإجراء يدويًا."
+    else:
+        reason_ar = "لا يوجد تطبيق تلقائي آمن لهذا النوع من الطلبات."
+        next_step_ar = "طبّق الإجراء يدويًا من الواجهة."
+    item = approvals_queue.mark_apply_result(
+        item["id"], status="approved_pending_manual_trigger",
+        result={"reason_ar": reason_ar, "next_step_ar": next_step_ar},
+    )
+    audit_log(
+        principal=principal, action="اعتماد أتمتة بانتظار تشغيل يدوي",
+        target=f"{item['pipeline']}/{item['id']}",
+        details=reason_ar,
+        transport=transport,
+    )
+    return {
+        "approval": item, "applied": False,
+        "message_ar": f"اعتُمد الطلب وبانتظار تشغيل يدوي: {reason_ar}",
+        "next_step_ar": next_step_ar,
+        "ephemeral_notice_ar": EPHEMERAL_NOTICE_AR,
+    }
 
 
 app.include_router(router)
