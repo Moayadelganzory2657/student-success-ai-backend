@@ -4446,6 +4446,19 @@ def _execute_automation_pipeline(
             "report": report, "message_ar": summary_ar,
         }, summary_ar, transport
 
+    if pipeline == "demo_seed":
+        _require_admin(principal)
+        if transport is None:
+            raise APIError(503, "Apps Script webhook is not configured.", "SHEETS_WEBHOOK_NOT_CONFIGURED", "رابط مزامنة جداول البيانات غير مضبوط على الخادم.")
+        from scripts.seed_demo_data import apply_seed, build_demo_cohort, dry_run_report
+        existing_students = transport.read_records("", "الطلاب")
+        existing_contacts = transport.list_contacts()
+        cohort = build_demo_cohort(36, month="2026-12")
+        plan = dry_run_report(cohort, existing_students, existing_contacts)
+        applied = apply_seed(transport, cohort, cleanup_contacts=True, existing_contacts=existing_contacts)
+        summary_ar = "طُبّقت البيانات التجريبية الموسومة: 36 طالبًا و288 درجة و72 قسم تقرير."
+        return {"pipeline": pipeline, "status": "completed", "approvals_created": 0, "auto_applied": True, "backup_counts": {"students_before": len(existing_students or []), "contacts_before": len(existing_contacts or [])}, "plan": plan, "result": applied, "message_ar": summary_ar}, summary_ar, transport
+
     if pipeline == "monthly_reports":
         # Sensitive: create the approval item ONLY. No PDFs, no emails
         # until a human approves (and even then see decide: the monthly

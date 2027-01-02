@@ -128,6 +128,16 @@ PIPELINES: dict[str, dict[str, Any]] = {
         "requires_gemini": False,
         "requires_sheets": True,
     },
+    "demo_seed": {
+        "id": "demo_seed",
+        "name_ar": "البيانات التجريبية الواقعية",
+        "description_ar": "تطبيق فوج تجريبي موسوم (36 طالبًا) لإظهار قوة النظام. للإدارة فقط وبطلب صريح.",
+        "schedule": {"cron": "", "label_ar": "يدوي — عند الطلب فقط"},
+        "sensitive": True,
+        "requires_approval": False,
+        "requires_gemini": False,
+        "requires_sheets": True,
+    },
     "data_quality": {
         "id": "data_quality",
         "name_ar": "فحص جودة البيانات",
