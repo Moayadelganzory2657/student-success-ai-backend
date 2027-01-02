@@ -556,3 +556,117 @@ class AdminUserPatchRequest(BaseModel):
     @classmethod
     def _active(cls, value: object) -> object:
         return _parse_active(value)
+
+
+# --- Tasks (لوحة المهام / Kanban) ------------------------------------------
+# Status/priority/role accept Arabic or English spellings and are stored
+# canonically (new/in_progress/waiting/done, low/medium/high/urgent);
+# unknown values are a 422 with an Arabic message from api/main.py, so
+# validators here only normalize what they recognize and pass the rest
+# through for that check. Persistence: backend/core/tasks.py.
+
+def _task_text(value: object, max_len: int) -> object:
+    # Explicit null = empty (create) / clear (patch, via model_fields_set).
+    if value is None:
+        return ""
+    return str(value).strip()[:max_len]
+
+
+class _TaskFields(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("title", mode="before", check_fields=False)
+    @classmethod
+    def _title(cls, value: object) -> object:
+        return _task_text(value, 200)
+
+    @field_validator("description", mode="before", check_fields=False)
+    @classmethod
+    def _description(cls, value: object) -> object:
+        return _task_text(value, 1000)
+
+    @field_validator("student_id", "class_name", mode="before",
+                     check_fields=False)
+    @classmethod
+    def _short_text(cls, value: object) -> object:
+        return _task_text(value, 64)
+
+    @field_validator("assignee_email", mode="before", check_fields=False)
+    @classmethod
+    def _email(cls, value: object) -> object:
+        if value is None:
+            return ""
+        return str(value).strip().lower()[:254]
+
+
+class TaskCreateRequest(_TaskFields):
+    title: str = Field(
+        min_length=1, max_length=200,
+        validation_alias=AliasChoices("title", "name", "العنوان"),
+    )
+    description: str = Field(
+        default="", max_length=1000,
+        validation_alias=AliasChoices(
+            "description", "details", "notes", "الوصف"),
+    )
+    status: str = Field(default="new", max_length=64)
+    priority: str = Field(default="medium", max_length=64)
+    due_date: str | None = Field(
+        default=None, max_length=64,
+        validation_alias=AliasChoices("due_date", "due_at", "deadline"),
+    )
+    student_id: str = Field(
+        default="", max_length=64,
+        validation_alias=AliasChoices("student_id", "student"),
+    )
+    assignee_email: str = Field(
+        default="", max_length=254,
+        validation_alias=AliasChoices(
+            "assignee_email", "assigned_to", "assignee"),
+    )
+    assignee_role: str = Field(
+        default="", max_length=64,
+        validation_alias=AliasChoices("assignee_role", "assigned_role"),
+    )
+    class_name: str = Field(
+        default="", max_length=64,
+        validation_alias=AliasChoices("class_name", "class", "الفصل"),
+    )
+
+
+class TaskPatchRequest(_TaskFields):
+    """Partial update; omitted fields keep stored values, explicit
+    null/empty clears description/due_date/student/assignee/class."""
+
+    title: str | None = Field(
+        default=None, max_length=200,
+        validation_alias=AliasChoices("title", "name", "العنوان"),
+    )
+    description: str | None = Field(
+        default=None, max_length=1000,
+        validation_alias=AliasChoices(
+            "description", "details", "notes", "الوصف"),
+    )
+    status: str | None = Field(default=None, max_length=64)
+    priority: str | None = Field(default=None, max_length=64)
+    due_date: str | None = Field(
+        default=None, max_length=64,
+        validation_alias=AliasChoices("due_date", "due_at", "deadline"),
+    )
+    student_id: str | None = Field(
+        default=None, max_length=64,
+        validation_alias=AliasChoices("student_id", "student"),
+    )
+    assignee_email: str | None = Field(
+        default=None, max_length=254,
+        validation_alias=AliasChoices(
+            "assignee_email", "assigned_to", "assignee"),
+    )
+    assignee_role: str | None = Field(
+        default=None, max_length=64,
+        validation_alias=AliasChoices("assignee_role", "assigned_role"),
+    )
+    class_name: str | None = Field(
+        default=None, max_length=64,
+        validation_alias=AliasChoices("class_name", "class", "الفصل"),
+    )

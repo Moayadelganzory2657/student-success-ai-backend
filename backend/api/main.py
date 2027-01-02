@@ -42,6 +42,8 @@ from backend.api.schemas import (
     PublicationExportRequest,
     ResearchExportRequest,
     SubjectGradeRequest,
+    TaskCreateRequest,
+    TaskPatchRequest,
     VerifyReportResponse,
     BatchPredictRequest,
     HealthResponse,
@@ -137,6 +139,26 @@ from backend.core.automation import (
     suggest_interventions,
 )
 from backend.core.grade_validation import previous_month, validate_grade_entry
+from backend.core.tasks import (
+    PRIORITY_AR,
+    PRIORITY_ORDER,
+    STATUS_AR,
+    TASK_PRIORITIES,
+    TASK_STATUSES,
+    can_view_task,
+    can_write_task,
+    clean_task,
+    encode_task_event,
+    fold_task_events,
+    is_task_event,
+    new_task_id,
+    normalize_assignee_role,
+    normalize_due_date,
+    normalize_priority,
+    normalize_status,
+    now_iso,
+    present_task,
+)
 from backend.core.result_extraction import (
     ALLOWED_MIME_TYPES,
     MAX_EXTRACT_BYTES,
@@ -2293,6 +2315,270 @@ def auth_me(principal: Principal = Depends(require_auth)) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------
+# Profile (الملف الشخصي) + dashboard summary (ملخص لوحة التحكم)
+# --------------------------------------------------------------------------
+
+_PROFILE_PERMISSIONS = {
+    "admin": [
+        "profile:read", "dashboard:read", "students:read", "students:write",
+        "tasks:read", "tasks:write", "tasks:delete", "interventions:write",
+        "reports:write", "users:manage", "audit:read", "automation:approve",
+    ],
+    "counselor": [
+        "profile:read", "dashboard:read", "students:read", "students:write",
+        "tasks:read", "tasks:write", "tasks:delete", "interventions:write",
+        "reports:write", "automation:approve",
+    ],
+    "teacher": [
+        "profile:read", "dashboard:read", "students:read_own_class",
+        "tasks:read_own_class_or_assigned",
+        "tasks:write_own_class_or_assigned",
+        "tasks:delete_own_class_or_assigned", "interventions:write_own_class",
+    ],
+    "parent": [
+        "profile:read", "dashboard:read_own_child", "tasks:read_own_child",
+        "students:read_own_child",
+    ],
+}
+
+
+@router.get("/me/profile", tags=["Auth"])
+def my_profile(principal: Principal = Depends(require_auth)) -> dict[str, Any]:
+    """Current user's profile from the verified token claims (no sheet
+    lookup, no secrets): identity, role, scope and permissions."""
+    scope_type = {
+        "admin": "all", "counselor": "all",
+        "teacher": "class", "parent": "student",
+    }.get(principal.role, "none")
+    profile = {
+        "email": principal.email,
+        "name": principal.name,
+        "role": principal.role,
+        "role_ar": ROLE_AR.get(principal.role, principal.role),
+        "student_id": principal.student_id,
+        "class_name": principal.class_name,
+        "auth_method": principal.auth_method,
+        "auth_enabled": bool(get_settings().APP_SECRET.strip()),
+        "read_only": principal.role == "parent",
+        "scope": {
+            "type": scope_type,
+            "type_ar": {"all": "الكل", "class": "فصل",
+                        "student": "طالب", "none": "لا شيء"}[scope_type],
+            "class_name": principal.class_name,
+            "student_id": principal.student_id,
+        },
+        "permissions": _PROFILE_PERMISSIONS.get(principal.role, []),
+    }
+    return {"profile": profile, "user": profile, **profile}
+
+
+def _dashboard_error_ar(exc: Exception) -> str:
+    if isinstance(exc, GoogleSheetsError):
+        return exc.message_ar or "تعذّر تحميل هذا الجزء حاليًا."
+    if isinstance(exc, APIError):
+        return exc.message_ar
+    return "تعذّر تحميل هذا الجزء حاليًا."
+
+
+def _recent_intervention(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "student_id": str(row.get("student_id") or "").strip(),
+        "action": str(row.get("action") or "").strip()[:300],
+        "result": str(row.get("result") or "").strip()[:300],
+        "notes": str(row.get("notes") or "").strip()[:300],
+        "created_by": str(row.get("created_by") or "").strip(),
+        "created_at": str(
+            row.get("created_at") or row.get("date") or row.get("time")
+            or row.get("الوقت") or row.get("التاريخ") or "").strip() or None,
+    }
+
+
+def _recent_report(row: dict[str, Any]) -> dict[str, Any]:
+    try:
+        risk_percent: float | None = float(row.get("risk_percent"))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        risk_percent = None
+    risk_level = str(row.get("risk_level") or "").strip()
+    return {
+        "student_id": str(row.get("student_id") or "").strip(),
+        "month": _archive_month(row.get("month")),
+        "risk_level": risk_level,
+        "risk_level_ar": risk_label_ar(risk_level) if risk_level else "",
+        "risk_percent": risk_percent,
+        "generated_at": str(row.get("generated_at") or "").strip() or None,
+    }
+
+
+@router.get("/dashboard/summary", tags=["Dashboard"])
+def dashboard_summary(
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Role-scoped counts + recent items for the dashboard home.
+
+    Graceful by design: every source (students/risk, tasks+interventions,
+    report sections) degrades independently to zero counts plus an Arabic
+    ``errors`` entry — including when the Sheets webhook is not configured
+    at all — instead of failing the whole summary. Scope: admin/counselor
+    everything; teacher their class (+ tasks assigned to them); parent
+    their child only. ``generated_at`` is UTC ISO-8601.
+    """
+    from datetime import datetime, timezone
+
+    generated_at = now_iso()
+    today = datetime.now(timezone.utc).date().isoformat()
+    errors: dict[str, str] = {}
+    transport = AppsScriptTransport.from_settings()
+
+    scoped_students: list[dict[str, Any]] = []
+    risk_counts = {"High": 0, "Medium": 0, "Low": 0}
+    tasks: list[dict[str, Any]] = []
+    interventions: list[dict[str, Any]] = []
+    reports: list[dict[str, Any]] = []
+
+    if transport is None:
+        errors["sheets"] = "رابط مزامنة جداول البيانات غير مضبوط على الخادم."
+    else:
+        try:
+            records = transport.read_records("", "الطلاب")
+            scoped_students = filter_records(principal, records)
+        except Exception as exc:  # graceful: counts stay zero
+            errors["students"] = _dashboard_error_ar(exc)
+        if scoped_students:
+            try:
+                stats = _cohort_snapshot(scoped_students, "early")["stats"]
+                risk_counts = {
+                    "High": int(stats["high_risk_count"]),
+                    "Medium": int(stats["medium_risk_count"]),
+                    "Low": int(stats["low_risk_count"]),
+                }
+            except Exception:
+                # Fall back to stored risk levels; never invent numbers.
+                for record in scoped_students:
+                    level = normalize_risk_level(record.get("risk_level"))
+                    if level in risk_counts:
+                        risk_counts[level] += 1
+                if not any(risk_counts.values()):
+                    errors["risk"] = (
+                        "تعذّر حساب مستويات الخطورة من البيانات الحالية.")
+        visible_ids = {
+            str(r.get("student_id") or "").strip()
+            for r in scoped_students
+            if str(r.get("student_id") or "").strip()
+        }
+        if principal.role == "parent" and principal.student_id:
+            visible_ids = {principal.student_id}
+
+        def _in_scope(student_id: str) -> bool:
+            return principal.unrestricted or student_id in visible_ids
+
+        try:
+            rows = _fetch_intervention_rows(transport)
+            tasks = [t for t in fold_task_events(rows)
+                     if can_view_task(principal, t)]
+            interventions = [
+                r for r in rows if not is_task_event(r)
+                and _in_scope(str(r.get("student_id") or "").strip())
+            ]
+        except Exception as exc:
+            errors["tasks"] = _dashboard_error_ar(exc)
+            errors["interventions"] = errors["tasks"]
+        try:
+            sections = transport.get_all_report_sections()
+            reports = [
+                s for s in sections if isinstance(s, dict)
+                and _in_scope(str(s.get("student_id") or "").strip())
+            ]
+        except Exception as exc:
+            errors["report_sections"] = _dashboard_error_ar(exc)
+
+    tasks_by_status = {
+        s: sum(1 for t in tasks if t["status"] == s) for s in TASK_STATUSES
+    }
+    tasks_by_priority = {
+        p: sum(1 for t in tasks if t["priority"] == p) for p in TASK_PRIORITIES
+    }
+    open_tasks = [t for t in tasks if t["status"] != "done"]
+    classes = {
+        record_class_name(r) for r in scoped_students if record_class_name(r)
+    }
+    pending_approvals = (
+        approvals_queue.pending_count()
+        if principal.auth_method == "none"
+        or principal.role in ("admin", "counselor")
+        else None
+    )
+    counts = {
+        "students": len(scoped_students),
+        "classes": len(classes),
+        "high_risk": risk_counts["High"],
+        "medium_risk": risk_counts["Medium"],
+        "low_risk": risk_counts["Low"],
+        "tasks": len(tasks),
+        "tasks_open": len(open_tasks),
+        "tasks_done": tasks_by_status["done"],
+        "tasks_overdue": sum(
+            1 for t in open_tasks if t["due_date"] and t["due_date"] < today),
+        "tasks_due_today": sum(
+            1 for t in open_tasks if t["due_date"] == today),
+        "interventions": len(interventions),
+        "report_sections": len(reports),
+        "pending_approvals": pending_approvals,
+    }
+    recent_tasks = [
+        present_task(t)
+        for t in sorted(tasks, key=lambda t: t["updated_at"] or "",
+                        reverse=True)[:5]
+    ]
+    recent_interventions = [
+        _recent_intervention(r) for r in list(reversed(interventions))[:5]
+    ]
+    recent_reports = [
+        _recent_report(r)
+        for r in sorted(
+            reports,
+            key=lambda r: (_archive_month(r.get("month")),
+                           str(r.get("generated_at") or "")),
+            reverse=True,
+        )[:5]
+    ]
+    return {
+        "generated_at": generated_at,
+        "scope": {
+            "role": principal.role,
+            "role_ar": ROLE_AR.get(principal.role, principal.role),
+            "class_name": principal.class_name,
+            "student_id": principal.student_id,
+            "read_only": principal.role == "parent",
+        },
+        "counts": counts,
+        "tasks_by_status": tasks_by_status,
+        "tasks_by_priority": tasks_by_priority,
+        "risk": {
+            "high": risk_counts["High"],
+            "medium": risk_counts["Medium"],
+            "low": risk_counts["Low"],
+        },
+        "recent": {
+            "tasks": recent_tasks,
+            "interventions": recent_interventions,
+            "reports": recent_reports,
+        },
+        "recent_tasks": recent_tasks,
+        "recent_interventions": recent_interventions,
+        "recent_reports": recent_reports,
+        "errors": errors,
+        "summary_ar": (
+            f"الطلاب {counts['students']} (خطورة عالية {counts['high_risk']}، "
+            f"متوسطة {counts['medium_risk']}، منخفضة {counts['low_risk']}) — "
+            f"المهام {counts['tasks']} (مفتوحة {counts['tasks_open']}، "
+            f"متأخرة {counts['tasks_overdue']}، منجزة {counts['tasks_done']}) — "
+            f"التدخلات {counts['interventions']} — "
+            f"أقسام التقارير {counts['report_sections']}."
+        ),
+    }
+
+
+# --------------------------------------------------------------------------
 # Report verification (public, no student data) + monthly run
 # --------------------------------------------------------------------------
 
@@ -2719,6 +3005,415 @@ def list_interventions(
         ]
     return {"student_id": fetch_sid or None, "interventions": items,
             "count": len(items)}
+
+
+# --------------------------------------------------------------------------
+# Tasks (لوحة المهام / Kanban) — CRUD persisted via the interventions
+# pattern (backend/core/tasks.py): each change appends one intervention
+# row carrying a JSON snapshot; reads fold the event log. RBAC:
+# admin/counselor all; teacher own class or assigned to them; parent
+# read-only for their own child. Every write is audit-logged.
+# --------------------------------------------------------------------------
+
+def _task_validation_error(detail: str, message_ar: str) -> APIError:
+    return APIError(422, detail, "INVALID_TASK", message_ar)
+
+
+def _validate_task_data(data: dict[str, Any]) -> dict[str, Any]:
+    """Normalize + validate a merged task dict; 422 (Arabic) on bad input."""
+    task = dict(data)
+    task["title"] = str(task.get("title") or "").strip()
+    if not task["title"]:
+        raise _task_validation_error(
+            "Task title is required.", "عنوان المهمة مطلوب؛ اكتب عنوانًا واضحًا.")
+    status = normalize_status(task.get("status") or "new")
+    if not status:
+        raise _task_validation_error(
+            f"Invalid task status: {task.get('status')!r}.",
+            "حالة المهمة غير صالحة؛ المسموح: جديدة، قيد التنفيذ، بانتظار، منجزة.")
+    task["status"] = status
+    priority = normalize_priority(task.get("priority") or "medium")
+    if not priority:
+        raise _task_validation_error(
+            f"Invalid task priority: {task.get('priority')!r}.",
+            "أولوية المهمة غير صالحة؛ المسموح: منخفضة، متوسطة، عالية، عاجلة.")
+    task["priority"] = priority
+    try:
+        task["due_date"] = normalize_due_date(task.get("due_date"))
+    except ValueError:
+        raise _task_validation_error(
+            f"Invalid due_date: {task.get('due_date')!r}.",
+            "تاريخ الاستحقاق غير صالح؛ المطلوب تاريخ مثل 2027-01-15.")
+    student_id = str(task.get("student_id") or "").strip()
+    if student_id and not _ADMIN_STUDENT_ID_RE.fullmatch(student_id):
+        raise _task_validation_error(
+            f"Invalid student_id: {student_id!r}.",
+            "معرّف الطالب غير صالح؛ استخدم المعرّف المجهول مثل STU-1001.")
+    task["student_id"] = student_id
+    assignee_email = normalize_email(task.get("assignee_email"))
+    if assignee_email and (
+        len(assignee_email) > 254 or not _ADMIN_EMAIL_RE.fullmatch(assignee_email)
+    ):
+        raise _task_validation_error(
+            f"Invalid assignee_email: {assignee_email!r}.",
+            "بريد المسؤول عن المهمة غير صالح.")
+    task["assignee_email"] = assignee_email
+    raw_role = str(task.get("assignee_role") or "").strip()
+    assignee_role = normalize_assignee_role(raw_role)
+    if raw_role and not assignee_role:
+        raise _task_validation_error(
+            f"Invalid assignee_role: {raw_role!r}.",
+            "دور المسؤول عن المهمة غير صالح؛ المسموح: إدارة، مرشد، معلم، ولي أمر.")
+    task["assignee_role"] = assignee_role
+    task["description"] = str(task.get("description") or "").strip()[:1000]
+    task["class_name"] = str(task.get("class_name") or "").strip()[:64]
+    return task
+
+
+def _fetch_intervention_rows(
+    transport: AppsScriptTransport, student_id: str = ""
+) -> list[dict[str, Any]]:
+    try:
+        data = transport.list_interventions(student_id)
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR",
+                       exc.message_ar) from exc
+    return [r for r in _webhook_list(data, "interventions", "items", "records")
+            if isinstance(r, dict)]
+
+
+def _append_task_event(transport: AppsScriptTransport,
+                       task: dict[str, Any]) -> None:
+    try:
+        transport.add_intervention(encode_task_event(task))
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR",
+                       exc.message_ar) from exc
+
+
+def _infer_task_class(transport: AppsScriptTransport,
+                      task: dict[str, Any]) -> dict[str, Any]:
+    """Admin/counselor: a known student's stored class wins over a
+    supplied/empty class_name. Lookup failure never blocks the write."""
+    if not task.get("student_id"):
+        return task
+    try:
+        student_class = _class_by_student_id(transport).get(
+            task["student_id"], "")
+    except APIError:
+        return task
+    if student_class:
+        task["class_name"] = student_class
+    return task
+
+
+def _check_teacher_task_write(
+    principal: Principal,
+    transport: AppsScriptTransport,
+    task: dict[str, Any],
+    *,
+    existing: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Teacher write gate (create/update/delete-result must stay visible).
+
+    A newly linked student must be in the teacher's own class (verified
+    against stored records, fail closed — self-assigning must not bypass
+    the class scope). A pre-existing task assigned to the teacher about
+    another class's student (created by admin/counselor) stays writable
+    as long as the student link itself is not changed.
+    """
+    if principal.role != "teacher":
+        return task
+    student_id = str(task.get("student_id") or "").strip()
+    student_changed = existing is None or \
+        student_id != str(existing.get("student_id") or "").strip()
+    if student_id and student_changed:
+        # Resolve the student's class first: visibility is judged on the
+        # resulting task, so an own-class task assigned to someone else
+        # is still the teacher's to create.
+        _require_teacher_class(principal)
+        student_class = _class_by_student_id(transport).get(student_id, "")
+        if student_class != principal.class_name:
+            raise _forbidden("هذا الطالب خارج فصلك المسجل.")
+        task["class_name"] = student_class
+    if not can_view_task(principal, task):
+        raise _forbidden(
+            "يمكنك إدارة مهام فصلك أو المهام المسندة إليك فقط.")
+    if existing is not None and not (student_id and student_changed) \
+            and task.get("class_name") not in (
+        existing.get("class_name"), principal.class_name
+    ):
+        raise _forbidden(
+            "لا يمكن نقل المهمة إلى فصل آخر؛ تواصل مع الإدارة أو المرشد.")
+    return task
+
+
+def _find_task(tasks: list[dict[str, Any]], task_id: str) -> dict[str, Any]:
+    wanted = task_id.strip()
+    for task in tasks:
+        if task["id"] == wanted:
+            return task
+    raise APIError(404, f"Task {wanted} not found.", "TASK_NOT_FOUND",
+                   "المهمة المطلوبة غير موجودة.")
+
+
+@router.post("/tasks", status_code=201, tags=["Tasks"])
+def create_task(
+    req: TaskCreateRequest, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
+    """Create a task. Parent is read-only (403). Teacher: own class or
+    assigned to themselves (default assignee is the creator)."""
+    if principal.role == "parent":
+        raise _forbidden("ولي الأمر يمكنه عرض مهام طالبه فقط دون إنشاء أو تعديل.")
+    _require_roles(principal, ("admin", "counselor", "teacher"))
+    data = _validate_task_data(req.model_dump())
+    if not data["assignee_email"]:
+        data["assignee_email"] = principal.email
+        if not data["assignee_role"]:
+            data["assignee_role"] = principal.role
+    transport = _require_transport()
+    if principal.role == "teacher":
+        data = _check_teacher_task_write(principal, transport, data)
+    else:
+        data = _infer_task_class(transport, data)
+    stamp = now_iso()
+    task = clean_task({
+        **data,
+        "id": new_task_id(),
+        "created_by": principal.email,
+        "created_by_role": principal.role,
+        "updated_by": principal.email,
+        "updated_by_role": principal.role,
+        "created_at": stamp,
+        "updated_at": stamp,
+        "completed_at": stamp if data["status"] == "done" else None,
+        "version": 1,
+        "deleted": False,
+    })
+    _append_task_event(transport, task)
+    audit_log(
+        principal=principal, action="إنشاء مهمة",
+        target=task["id"],
+        details=(
+            f"العنوان: {task['title'][:100]} — الحالة: {STATUS_AR[task['status']]}"
+            f" — الأولوية: {PRIORITY_AR[task['priority']]}"
+            + (f" — الطالب: {task['student_id']}" if task["student_id"] else "")
+            + (f" — الفصل: {task['class_name']}" if task["class_name"] else "")
+            + (f" — المسؤول: {task['assignee_email']}"
+               if task["assignee_email"] else "")
+        ),
+        transport=transport,
+    )
+    view = present_task(task)
+    return {"task": view, **view}
+
+
+@router.get("/tasks", tags=["Tasks"])
+def list_tasks(
+    status: str | None = Query(None),
+    priority: str | None = Query(None),
+    student_id: str | None = Query(None),
+    assignee_email: str | None = Query(None),
+    assignee_role: str | None = Query(None),
+    class_name: str | None = Query(None),
+    search: str | None = Query(None),
+    q: str | None = Query(None),
+    overdue: bool | None = Query(None),
+    limit: int = Query(200, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Kanban list, scoped per role. ``columns`` groups the returned page
+    by status; ``counts_by_status`` covers the full filtered scope."""
+    wanted_status = None
+    if status:
+        wanted_status = normalize_status(status)
+        if not wanted_status:
+            raise _task_validation_error(
+                f"Invalid task status: {status!r}.",
+                "حالة المهمة غير صالحة؛ المسموح: جديدة، قيد التنفيذ، بانتظار، منجزة.")
+    wanted_priority = None
+    if priority:
+        wanted_priority = normalize_priority(priority)
+        if not wanted_priority:
+            raise _task_validation_error(
+                f"Invalid task priority: {priority!r}.",
+                "أولوية المهمة غير صالحة؛ المسموح: منخفضة، متوسطة، عالية، عاجلة.")
+    wanted_role = None
+    if assignee_role:
+        wanted_role = normalize_assignee_role(assignee_role)
+        if not wanted_role:
+            raise _task_validation_error(
+                f"Invalid assignee_role: {assignee_role!r}.",
+                "دور المسؤول عن المهمة غير صالح؛ المسموح: إدارة، مرشد، معلم، ولي أمر.")
+    sid = (student_id or "").strip()
+    if principal.role == "parent" and sid and sid != principal.student_id:
+        raise _forbidden("يمكنك عرض مهام طالبك فقط.")
+    transport = _require_transport()
+    tasks = [t for t in fold_task_events(_fetch_intervention_rows(transport))
+             if can_view_task(principal, t)]
+    needle = (search or q or "").strip().lower()
+
+    def _matches(task: dict[str, Any], *, ignore_status: bool = False) -> bool:
+        if wanted_status and not ignore_status \
+                and task["status"] != wanted_status:
+            return False
+        if wanted_priority and task["priority"] != wanted_priority:
+            return False
+        if sid and task["student_id"] != sid:
+            return False
+        if assignee_email and task["assignee_email"] != \
+                normalize_email(assignee_email):
+            return False
+        if wanted_role and task["assignee_role"] != wanted_role:
+            return False
+        if class_name and task["class_name"] != class_name.strip():
+            return False
+        if needle and needle not in (
+            task["title"] + " " + task["description"] + " "
+            + task["student_id"]
+        ).lower():
+            return False
+        if overdue is not None and \
+                present_task(task)["is_overdue"] is not overdue:
+            return False
+        return True
+
+    base = [t for t in tasks if _matches(t, ignore_status=True)]
+    counts_by_status = {
+        s: sum(1 for t in base if t["status"] == s) for s in TASK_STATUSES
+    }
+    counts_by_priority = {
+        p: sum(1 for t in base if t["priority"] == p) for p in TASK_PRIORITIES
+    }
+    filtered = [t for t in base if _matches(t)]
+    filtered.sort(key=lambda t: t["updated_at"] or "", reverse=True)
+    filtered.sort(key=lambda t: (
+        t["due_date"] is None, t["due_date"] or "9999-12-31",
+        PRIORITY_ORDER[t["priority"]],
+    ))
+    page = [present_task(t) for t in filtered[offset:offset + limit]]
+    return {
+        "tasks": page,
+        "count": len(page),
+        "total": len(filtered),
+        "limit": limit,
+        "offset": offset,
+        "counts_by_status": counts_by_status,
+        "counts_by_priority": counts_by_priority,
+        "columns": {
+            s: [t for t in page if t["status"] == s] for s in TASK_STATUSES
+        },
+    }
+
+
+@router.get("/tasks/{task_id}", tags=["Tasks"])
+def get_task(
+    task_id: str, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
+    transport = _require_transport()
+    task = _find_task(
+        fold_task_events(_fetch_intervention_rows(transport)), task_id)
+    if not can_view_task(principal, task):
+        raise _forbidden("ليس لديك صلاحية لعرض هذه المهمة.")
+    view = present_task(task)
+    return {"task": view, **view}
+
+
+@router.patch("/tasks/{task_id}", tags=["Tasks"])
+@router.put("/tasks/{task_id}", tags=["Tasks"])
+def update_task(
+    task_id: str,
+    req: TaskPatchRequest,
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Partial update (kanban drag = PATCH {status}). Parent read-only;
+    teacher must keep the task in their class/assigned scope."""
+    if principal.role == "parent":
+        raise _forbidden("ولي الأمر يمكنه عرض مهام طالبه فقط دون إنشاء أو تعديل.")
+    _require_roles(principal, ("admin", "counselor", "teacher"))
+    transport = _require_transport()
+    existing = _find_task(
+        fold_task_events(_fetch_intervention_rows(transport)), task_id)
+    if not can_write_task(principal, existing):
+        raise _forbidden("ليس لديك صلاحية لتعديل هذه المهمة.")
+    merged = dict(existing)
+    for field in req.model_fields_set:
+        merged[field] = getattr(req, field)
+    merged = _validate_task_data(merged)
+    if principal.role == "teacher":
+        merged = _check_teacher_task_write(
+            principal, transport, merged, existing=existing)
+    elif merged["student_id"] != existing["student_id"] \
+            or not merged["class_name"]:
+        merged = _infer_task_class(transport, merged)
+    stamp = now_iso()
+    completed_at = existing.get("completed_at")
+    if merged["status"] == "done" and existing["status"] != "done":
+        completed_at = stamp
+    elif merged["status"] != "done":
+        completed_at = None
+    task = clean_task({
+        **merged,
+        "id": existing["id"],
+        "created_by": existing["created_by"],
+        "created_by_role": existing["created_by_role"],
+        "created_at": existing["created_at"],
+        "updated_by": principal.email,
+        "updated_by_role": principal.role,
+        "updated_at": stamp,
+        "completed_at": completed_at,
+        "version": existing["version"] + 1,
+        "deleted": False,
+    })
+    _append_task_event(transport, task)
+    audit_log(
+        principal=principal, action="تحديث مهمة",
+        target=task["id"],
+        details=(
+            f"العنوان: {task['title'][:100]} — الحالة: "
+            f"{STATUS_AR[existing['status']]} ← {STATUS_AR[task['status']]}"
+            f" — الأولوية: {PRIORITY_AR[task['priority']]}"
+            + (f" — الطالب: {task['student_id']}" if task["student_id"] else "")
+        ),
+        transport=transport,
+    )
+    view = present_task(task)
+    return {"task": view, **view}
+
+
+@router.delete("/tasks/{task_id}", tags=["Tasks"])
+def delete_task(
+    task_id: str, principal: Principal = Depends(require_auth)
+) -> dict[str, Any]:
+    """Delete = append a tombstone snapshot (the event log, and with it
+    the audit trail, is never rewritten). Parent read-only."""
+    if principal.role == "parent":
+        raise _forbidden("ولي الأمر يمكنه عرض مهام طالبه فقط دون إنشاء أو تعديل.")
+    _require_roles(principal, ("admin", "counselor", "teacher"))
+    transport = _require_transport()
+    existing = _find_task(
+        fold_task_events(_fetch_intervention_rows(transport)), task_id)
+    if not can_write_task(principal, existing):
+        raise _forbidden("ليس لديك صلاحية لحذف هذه المهمة.")
+    stamp = now_iso()
+    tombstone = clean_task({
+        **existing,
+        "updated_by": principal.email,
+        "updated_by_role": principal.role,
+        "updated_at": stamp,
+        "version": existing["version"] + 1,
+        "deleted": True,
+    })
+    _append_task_event(transport, tombstone)
+    audit_log(
+        principal=principal, action="حذف مهمة",
+        target=existing["id"],
+        details=f"العنوان: {existing['title'][:100]}",
+        transport=transport,
+    )
+    return {"deleted": True, "id": existing["id"],
+            "task": present_task(existing)}
 
 
 class SubjectGradeEntryRequest(SubjectGradeRequest):
