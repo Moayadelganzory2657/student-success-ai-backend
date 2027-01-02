@@ -109,10 +109,16 @@ class SecurityMiddleware(BaseHTTPMiddleware):
             )
 
         if is_api_write:
+            # Result-sheet extraction accepts a 10 MB file (enforced exactly
+            # in the endpoint); allow multipart overhead above the generic
+            # body cap for that one path only.
+            max_body = self._max_body
+            if path == "/api/v1/entry/extract-result":
+                max_body = max(max_body, 10 * 1024 * 1024 + 1024 * 1024)
             content_length = request.headers.get("content-length")
             if content_length is not None:
                 try:
-                    if int(content_length) > self._max_body:
+                    if int(content_length) > max_body:
                         return _error(
                             413,
                             "Request body too large.",

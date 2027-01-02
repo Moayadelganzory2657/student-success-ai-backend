@@ -124,6 +124,14 @@ from backend.core.publication import publication_export, research_abstract
 from backend.core.user_manual import render_user_manual_pdf
 from backend.core.audit import audit_log
 from backend.core.grade_validation import previous_month, validate_grade_entry
+from backend.core.result_extraction import (
+    ALLOWED_MIME_TYPES,
+    MAX_EXTRACT_BYTES,
+    ExtractionError,
+    extract_result_document,
+    mime_matches_content,
+    sanitize_extraction,
+)
 from backend.core.security import SecurityMiddleware
 from backend.core.interventions import (
     generate_student_improvement_plan,
@@ -2794,6 +2802,57 @@ def upsert_subject_grade(
             "jump": check["jump"],
         },
     }
+
+
+@router.post("/entry/extract-result", tags=["Grade Entry"])
+async def extract_result(
+    file: UploadFile = File(...),
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Extract structured grade fields from a result-sheet PDF/image.
+
+    Staff only (admin/counselor/teacher). The file (PDF/image, max 10 MB)
+    is read in memory, sent server-side to Gemini (GEMINI_API_KEY), and
+    never stored — no disk, Sheets, Drive, or audit-log copy. Student
+    names are stripped from the output; nothing is saved here, the entry
+    form pre-fills from the returned fields and a human confirms before
+    the normal verified grade-entry save.
+    """
+    _require_staff(principal)
+    mime_type = (file.content_type or "").split(";")[0].strip().lower()
+    if mime_type not in ALLOWED_MIME_TYPES:
+        raise APIError(
+            415, "Unsupported file type for result extraction.",
+            "UNSUPPORTED_FILE_TYPE",
+            "نوع الملف غير مدعوم؛ ارفع كشف النتيجة PDF أو صورة (JPG/PNG/WebP).",
+        )
+    file_bytes = await file.read(MAX_EXTRACT_BYTES + 1)
+    if len(file_bytes) > MAX_EXTRACT_BYTES:
+        raise APIError(
+            413, "Uploaded file exceeds the 10 MB limit.",
+            "PAYLOAD_TOO_LARGE",
+            "حجم الملف أكبر من الحد المسموح (10 ميجابايت).",
+        )
+    if not file_bytes:
+        raise APIError(
+            422, "Uploaded file is empty.", "EMPTY_FILE",
+            "الملف المرفوع فارغ؛ ارفع كشف نتيجة صالحًا.",
+        )
+    if not mime_matches_content(mime_type, file_bytes):
+        raise APIError(
+            415, "File content does not match its declared type.",
+            "UNSUPPORTED_FILE_TYPE",
+            "محتوى الملف لا يطابق نوعه المعلن؛ ارفع PDF أو صورة أصلية.",
+        )
+    try:
+        extracted = extract_result_document(file_bytes, mime_type)
+    except ExtractionError as exc:
+        raise APIError(
+            exc.status_code, exc.error_code, exc.error_code, exc.message_ar
+        ) from exc
+    # Belt-and-braces: re-sanitize so no name-like key can reach the caller
+    # even if the extractor changes.
+    return sanitize_extraction(extracted)
 
 
 @router.get("/subject-grades", tags=["Subject Grades"])
