@@ -9,17 +9,25 @@ proxies request/verify and, on a valid code, issues a signed token:
 Claims: email, role, student_id, class_name, name, iat, exp (12h).
 Signing key: env APP_SECRET. No third-party JWT dependency (hmac/hashlib).
 
-Roles: admin | counselor | teacher | parent | service (X-API-Key caller).
-Scope limits (enforced in api/main.py, helpers here):
+Roles: admin (إدارة) | counselor (مرشد) | teacher (معلم) | parent (ولي أمر).
+There is no service role: X-API-Key ships in the browser bundle, so it is
+only a friction gate (core/security.py), never an identity.
+Scope limits (enforced in api/main.py, helpers here), all fail closed:
 - parent: only records/results whose student_id equals the token claim;
-  a parent token without student_id sees nothing (fail closed).
-- teacher: filtered to the token class_name *when a record carries a class*
-  (class_name / الفصل / class). Records without any class field cannot be
-  attributed, so they pass — documented limitation; keep الفصل populated
-  in the sheet for strict teacher scoping. Teacher writes that carry no
-  class in the payload (interventions, subject grades) are not class-checked.
-- counselor / admin / service: unrestricted.
-- unknown roles: fail closed to own-student_id-only (like parent).
+  a parent token without student_id sees nothing.
+- teacher: only stored records whose class (class_name / الفصل / class)
+  exactly equals the token class_name. A teacher token without a class
+  claim, and stored records without a class, are out of scope. Caller-
+  supplied hypothetical payloads (predict/explain) are checked in
+  api/main.py: a payload class that differs from the claim is denied.
+- counselor: unrestricted student data + operations, but NOT admin-only
+  endpoints (research export, audit log). There is no counselor-assignment
+  claim in the token or contacts sheet today, so مرشد scope is all
+  students; restricting to assigned students needs a sheet column +
+  token claim first (documented gap).
+- admin: unrestricted, including admin-only endpoints.
+- unknown roles: denied (no token is issued for them; existing tokens
+  with an unknown role get 403 in api/main.py).
 """
 
 from __future__ import annotations
@@ -45,8 +53,9 @@ _ROLE_ALIASES = {
     "teacher": "teacher", "معلم": "teacher", "معلمة": "teacher",
     "parent": "parent", "guardian": "parent",
     "ولي أمر": "parent", "ولي الامر": "parent", "ولي الأمر": "parent",
-    "service": "service",
 }
+
+KNOWN_ROLES = ("admin", "counselor", "teacher", "parent")
 
 CLASS_FIELDS = ("class_name", "الفصل", "class", "Class", "الصف")
 
@@ -157,8 +166,9 @@ def verify_token(secret: str, token: str, *, now: float | None = None) -> dict[s
 class Principal:
     """Authenticated caller. auth_method: bearer | api_key | none.
 
-    ``none`` means APP_SECRET is unset: auth is disabled and behavior is
-    exactly as before this layer existed (unrestricted, role=admin-shaped).
+    ``none`` means APP_SECRET is unset outside production: auth is disabled
+    for local development only (unrestricted). In production api/main.py
+    fails closed (503) when APP_SECRET is unset.
     """
 
     email: str = ""
@@ -179,13 +189,9 @@ class Principal:
             auth_method="bearer",
         )
 
-    @classmethod
-    def service(cls) -> "Principal":
-        return cls(role="service", auth_method="api_key")
-
     @property
     def unrestricted(self) -> bool:
-        return self.auth_method == "none" or self.role in ("admin", "counselor", "service")
+        return self.auth_method == "none" or self.role in ("admin", "counselor")
 
 
 def record_student_id(record: dict[str, Any]) -> str:
@@ -201,15 +207,16 @@ def record_class_name(record: dict[str, Any]) -> str:
 
 
 def can_access_record(principal: Principal, record: dict[str, Any]) -> bool:
+    """Stored-record scope check, fail closed for teacher and parent."""
     if principal.unrestricted:
         return True
     if principal.role == "teacher":
-        if not principal.class_name:
-            return True  # no class claim -> nothing to scope to (documented)
-        record_class = record_class_name(record)
-        return not record_class or record_class == principal.class_name
-    # parent + any unknown role: own student only, fail closed.
-    return bool(principal.student_id) and record_student_id(record) == principal.student_id
+        return bool(principal.class_name) and \
+            record_class_name(record) == principal.class_name
+    if principal.role == "parent":
+        return bool(principal.student_id) and \
+            record_student_id(record) == principal.student_id
+    return False  # unknown role
 
 
 def can_access_student(
@@ -220,11 +227,14 @@ def can_access_student(
     if principal.unrestricted:
         return True
     if principal.role == "teacher":
-        if record is None or not principal.class_name:
-            return True  # class unknown without the record (documented limit)
-        record_class = record_class_name(record)
-        return not record_class or record_class == principal.class_name
-    return bool(principal.student_id) and str(student_id).strip() == principal.student_id
+        # Without the stored record the class cannot be verified: deny.
+        # Callers that only have a caller-supplied payload use the payload
+        # check in api/main.py instead of this stored-record check.
+        return record is not None and can_access_record(principal, record)
+    if principal.role == "parent":
+        return bool(principal.student_id) and \
+            str(student_id).strip() == principal.student_id
+    return False  # unknown role
 
 
 def filter_records(

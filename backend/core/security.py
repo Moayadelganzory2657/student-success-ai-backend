@@ -2,12 +2,12 @@
 
 Design notes (see integration/SECURITY_AUDIT.md):
 - APP_API_KEY is optional-but-enforced-when-set: when configured, every
-  POST /api/v1/* (except health) must carry a matching X-API-Key header.
-  The frontend key (VITE_API_KEY) is necessarily visible in the browser
-  bundle, so it is a friction/abuse barrier, not a real secret; the
-  per-IP rate limit + strict CORS + body caps are the compensating controls.
-  Real user authentication (login + roles) is still required before any
-  real student data is used.
+  write /api/v1/* (except public auth/health) must carry a matching
+  X-API-Key header OR a Bearer token. The frontend key (VITE_API_KEY) is
+  necessarily visible in the browser bundle, so it is only a friction/
+  abuse barrier, never an identity: api/main.py require_auth accepts a
+  valid Bearer token with a known role only, and X-API-Key alone gets 401.
+  Per-IP rate limit + strict CORS + body caps are compensating controls.
 - Rate limiting is in-memory per process (single Railway instance today).
   Behind a proxy we trust the first X-Forwarded-For hop only for bucketing.
 """
@@ -124,10 +124,8 @@ class SecurityMiddleware(BaseHTTPMiddleware):
                                   "طلب غير صالح.")
             if self._api_key:
                 provided = request.headers.get("x-api-key", "")
-                # When magic-code auth is enabled (APP_SECRET set), a Bearer
-                # token is an alternative credential: the auth dependency in
-                # api/main.py verifies it (invalid token -> 401 there), so
-                # the API-key gate must not block it here.
+                # A Bearer token bypasses this friction gate only: the auth
+                # dependency in api/main.py verifies it (invalid -> 401).
                 bearer = request.headers.get("authorization", "")
                 has_bearer = (
                     bool(get_settings().APP_SECRET.strip())

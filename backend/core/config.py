@@ -117,12 +117,15 @@ class Settings(BaseSettings):
     APP_API_KEY: str = ""
     # Magic-code auth (core/auth.py): set APP_SECRET (long random value, host
     # env only) to enable login tokens + role scoping on /api/v1/*. While it
-    # is empty, auth endpoints return 503 auth_not_configured and existing
-    # behavior (optional X-API-Key gate) is unchanged.
+    # is empty, production fails closed (503 on /api/v1/* except public
+    # routes); only local development runs unrestricted. X-API-Key alone
+    # never authenticates.
     APP_SECRET: str = ""
     # Comma-separated emails that always receive role=admin after a valid
     # login code, regardless of the contacts sheet.
-    ADMIN_EMAILS: str = "moayadelganzory@gmail.com"
+    # Transitional (account migration 2026-12-31): mj added alongside main;
+    # remove main only after mj sender/login is verified end-to-end.
+    ADMIN_EMAILS: str = "mjgegvdj@gmail.com"
 
     @property
     def admin_emails(self) -> set[str]:

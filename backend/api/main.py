@@ -20,6 +20,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.exceptions import RequestValidationError
+from pydantic import Field
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
@@ -95,6 +96,7 @@ from backend.core.arabic import (
     subject_label_ar,
 )
 from backend.core.auth import (
+    KNOWN_ROLES,
     TOKEN_TTL_SECONDS,
     Principal,
     TokenError,
@@ -119,6 +121,7 @@ from backend.core.academic_analytics import (
 from backend.core.publication import publication_export, research_abstract
 from backend.core.user_manual import render_user_manual_pdf
 from backend.core.audit import audit_log
+from backend.core.grade_validation import previous_month, validate_grade_entry
 from backend.core.security import SecurityMiddleware
 from backend.core.interventions import (
     generate_student_improvement_plan,
@@ -393,11 +396,12 @@ def _build_batch_outputs(
 # Magic-code auth + role scoping.
 #
 # When APP_SECRET is set, every /api/v1/* route requires a valid Bearer
-# token (issued by /auth/verify-code) OR X-API-Key == APP_API_KEY (service
-# fallback), except the public routes below. When APP_SECRET is unset the
-# dependency is a no-op (Principal auth_method="none", unrestricted) so
-# existing behavior is unchanged; the auth endpoints themselves then
-# return 503 auth_not_configured.
+# token (issued by /auth/verify-code) with a known role, except the public
+# routes below. X-API-Key is NOT an identity (it ships in the browser
+# bundle): it remains only a friction gate in core/security.py and never
+# grants access by itself. When APP_SECRET is unset, production fails
+# closed (503) and only local development runs unrestricted
+# (Principal auth_method="none").
 # Scope limits are documented in backend/core/auth.py.
 # --------------------------------------------------------------------------
 
@@ -417,9 +421,21 @@ def _is_public(request: Request) -> bool:
 def require_auth(request: Request) -> Principal:
     """Router-level dependency; handlers re-depend on it to get the Principal
     (FastAPI caches the result per request)."""
-    secret = get_settings().APP_SECRET.strip()
-    if not secret or _is_public(request):
+    if _is_public(request):
         principal = Principal()
+        request.state.principal = principal
+        return principal
+
+    secret = get_settings().APP_SECRET.strip()
+    if not secret:
+        if get_settings().APP_ENV == "production":
+            raise APIError(
+                status_code=503,
+                detail="auth_not_configured: APP_SECRET is not set on the server.",
+                error_code="AUTH_NOT_CONFIGURED",
+                message_ar="تسجيل الدخول غير مفعّل على الخادم بعد.",
+            )
+        principal = Principal()  # local development only
         request.state.principal = principal
         return principal
 
@@ -428,26 +444,19 @@ def require_auth(request: Request) -> Principal:
         token = authorization[7:].strip()
         try:
             principal = Principal.from_claims(verify_token(secret, token))
-            request.state.principal = principal
-            return principal
         except TokenError:
-            pass  # fall through to the service-key fallback, else 401
-
-    api_key = get_settings().APP_API_KEY.strip()
-    provided = request.headers.get("x-api-key", "")
-    if api_key and provided:
-        import hmac as _hmac
-
-        if _hmac.compare_digest(provided, api_key):
-            principal = Principal.service()
+            principal = None
+        if principal is not None:
+            if principal.role not in KNOWN_ROLES:
+                raise _forbidden("دور هذا الحساب غير معرّف في النظام.")
             request.state.principal = principal
             return principal
 
     raise APIError(
         status_code=401,
-        detail="Missing or invalid Bearer token / X-API-Key.",
+        detail="Missing or invalid Bearer token.",
         error_code="UNAUTHORIZED",
-        message_ar="يلزم تسجيل الدخول أو مفتاح API صحيح للوصول إلى هذه الخدمة.",
+        message_ar="يلزم تسجيل الدخول للوصول إلى هذه الخدمة.",
     )
 
 
@@ -456,13 +465,15 @@ def _forbidden(message_ar: str = "ليس لديك صلاحية للوصول إل
 
 
 def _require_roles(principal: Principal, roles: tuple[str, ...]) -> None:
-    if principal.unrestricted or principal.role in roles:
+    # Explicit role list only: counselor being data-unrestricted must not
+    # silently pass a future admin-only list (see _require_admin).
+    if principal.auth_method == "none" or principal.role in roles:
         return
     raise _forbidden()
 
 
 def _require_staff(principal: Principal) -> None:
-    """Admin/counselor/teacher (+ service key / auth-disabled mode).
+    """Admin/counselor/teacher (+ auth-disabled local mode).
     Parent and unknown roles are forbidden."""
     _require_roles(principal, ("admin", "counselor", "teacher"))
 
@@ -470,11 +481,78 @@ def _require_staff(principal: Principal) -> None:
 def _require_admin(principal: Principal) -> None:
     """Strict admin-only (research export, audit log): counselor/teacher/
     parent are denied even though counselor is otherwise unrestricted.
-    The service API key and auth-disabled mode (APP_SECRET unset, the
-    pre-auth behavior) remain allowed."""
-    if principal.auth_method == "none" or principal.role in ("admin", "service"):
+    Only auth-disabled local mode remains allowed besides admin."""
+    if principal.auth_method == "none" or principal.role == "admin":
         return
     raise _forbidden("هذه الخدمة متاحة للإدارة فقط.")
+
+
+def _require_teacher_class(principal: Principal) -> None:
+    """Stored-cohort endpoints: a teacher without a class claim fails closed
+    instead of seeing every class."""
+    if principal.role == "teacher" and not principal.class_name:
+        raise _forbidden("حساب المعلم غير مرتبط بفصل؛ تواصل مع إدارة المدرسة.")
+
+
+def _check_payload_student(
+    principal: Principal, payload: dict[str, Any], *, require_parent_id: bool = False
+) -> None:
+    """Caller-supplied payload check (predict/explain/report payloads).
+
+    Parent: payload student_id must be their own (a payload without an id is
+    a hypothetical record, allowed unless require_parent_id). Teacher: a
+    payload class that differs from the claim is denied; an unattributed
+    payload is data the caller already supplied, not stored-data access.
+    Stored records use can_access_record/can_access_student (fail closed).
+    """
+    if principal.unrestricted:
+        return
+    sid = str(payload.get("student_id") or "").strip()
+    if principal.role == "parent":
+        if require_parent_id and not sid:
+            raise _forbidden("يمكنك عرض بيانات طالبك فقط.")
+        if sid and sid != principal.student_id:
+            raise _forbidden("يمكنك عرض بيانات طالبك فقط.")
+        return
+    if principal.role == "teacher":
+        payload_class = record_class_name(payload)
+        if payload_class and payload_class != principal.class_name:
+            raise _forbidden("هذا الطالب خارج فصلك المسجل.")
+        return
+    raise _forbidden()
+
+
+def _class_by_student_id(transport: AppsScriptTransport) -> dict[str, str]:
+    try:
+        records = transport.read_records("", "الطلاب")
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR",
+                       exc.message_ar) from exc
+    return {
+        str(r.get("student_id") or "").strip(): record_class_name(r)
+        for r in records if str(r.get("student_id") or "").strip()
+    }
+
+
+def _require_teacher_owns_student(
+    principal: Principal, transport: AppsScriptTransport, student_id: str
+) -> None:
+    """Teacher write/read on one stored student: class must match exactly
+    (unknown student or missing class = out of scope, fail closed)."""
+    if principal.role != "teacher":
+        return
+    _require_teacher_class(principal)
+    class_map = _class_by_student_id(transport)
+    if class_map.get(student_id.strip()) != principal.class_name:
+        raise _forbidden("هذا الطالب خارج فصلك المسجل.")
+
+
+def _scrub_validation(validation: Any, visible_rows: int) -> dict[str, Any]:
+    """Validation aggregates describe the whole submitted/stored cohort;
+    scoped callers only learn their own visible row count."""
+    base = dict(validation) if isinstance(validation, dict) else {}
+    return {**base, "n_rows": visible_rows, "missing_by_col": [],
+            "total_missing_cells": 0, "range_issues": []}
 
 
 def _scope_batch_output(
@@ -489,11 +567,15 @@ def _scope_batch_output(
     class_by_student = class_by_student or {}
 
     def _visible(item: dict[str, Any]) -> bool:
-        record = {
-            "student_id": item.get("student_id", ""),
-            "class_name": class_by_student.get(str(item.get("student_id", "")), ""),
-        }
-        return can_access_record(principal, record)
+        sid = str(item.get("student_id", "")).strip()
+        if principal.role == "parent":
+            return bool(principal.student_id) and sid == principal.student_id
+        if principal.role == "teacher":
+            item_class = class_by_student.get(sid, "")
+            # Caller-supplied batch: attributed other-class rows are hidden;
+            # unattributed rows are the caller's own supplied data.
+            return not item_class or item_class == principal.class_name
+        return False
 
     results = [r for r in output.get("results", []) if _visible(r)]
     plans = [p for p in output.get("priority_plans", []) if _visible(p)]
@@ -508,6 +590,7 @@ def _scope_batch_output(
         **output,
         "results": results,
         "priority_plans": plans,
+        "validation": _scrub_validation(output.get("validation"), total),
         "summary_kpis": {
             "total_students": total,
             "high_risk_count": counts["High"],
@@ -583,7 +666,9 @@ def get_sample_students(
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
     risk_level: str | None = Query(None),
+    principal: Principal = Depends(require_auth),
 ) -> dict[str, Any]:
+    _require_staff(principal)  # reference cohort is staff-only, not parent
     horizon = normalize_horizon(horizon)  # Arabic مبكر/متأخر accepted
     if risk_level is not None:
         risk_level = normalize_risk_level(risk_level)
@@ -669,7 +754,9 @@ def get_sample_students(
 def get_sample_student_by_id(
     student_id: str,
     horizon: str = Query("early"),
+    principal: Principal = Depends(require_auth),
 ) -> dict[str, Any]:
+    _require_staff(principal)
     horizon = normalize_horizon(horizon)
     raw_df = load_default_data()
     matches = raw_df[raw_df["student_id"].astype(str) == str(student_id).strip()]
@@ -726,9 +813,7 @@ def predict_single(
     # Parent/unknown roles may only score their own student_id. A payload
     # without student_id is a hypothetical/what-if record, not a real
     # student, so it is allowed (documented limit).
-    payload_sid = str(req.student.get("student_id") or "").strip()
-    if payload_sid and not can_access_student(principal, payload_sid, req.student):
-        raise _forbidden("يمكنك عرض بيانات طالبك فقط.")
+    _check_payload_student(principal, req.student)
     try:
         norm_df = normalize_student_payload(req.student, horizon=req.horizon)
     except ValueError as exc:
@@ -877,15 +962,25 @@ async def predict_upload(
 def reports_generate(
     req: ReportRequestSchema, principal: Principal = Depends(require_auth)
 ) -> dict[str, Any]:
-    # Parent/unknown roles: only own student_id in any targeting field.
-    if not principal.unrestricted and principal.role != "teacher":
-        targeted = list(req.student_ids or [])
-        for payload in [req.student_payload] + list(req.students or []):
-            if isinstance(payload, dict) and payload.get("student_id"):
-                targeted.append(str(payload["student_id"]))
-        if any(not can_access_student(principal, sid) for sid in targeted):
-            raise _forbidden("يمكنك إنشاء تقارير طالبك فقط.")
+    # Parent/teacher: explicit payloads only. student_ids/cohort/no-target
+    # resolve against the reference cohort or a cohort summary, which is
+    # outside a parent's own-child / teacher's own-class scope.
+    if not principal.unrestricted:
+        if req.student_ids or req.cohort_summary is not None:
+            raise _forbidden("يمكنك إنشاء تقارير نطاقك فقط.")
+        payloads = [p for p in [req.student_payload] + list(req.students or [])
+                    if isinstance(p, dict)]
+        if not payloads:
+            raise _forbidden("يمكنك إنشاء تقارير نطاقك فقط.")
+        for payload in payloads:
+            _check_payload_student(
+                principal, payload,
+                require_parent_id=principal.role == "parent")
     core_req = ReportGenerationRequest(**req.model_dump())
+    if not principal.unrestricted:
+        # Caller-supplied AI provider/base_url (SSRF + key abuse) is an
+        # admin/counselor option; scoped roles use server configuration.
+        core_req.ai_config = None
     try:
         result = generate_report(core_req)
         audit_log(
@@ -1084,9 +1179,12 @@ def student_pdf_report(
     req: StudentPdfReportRequest, principal: Principal = Depends(require_auth)
 ) -> dict[str, Any]:
     # Parent check happens before any sheet lookup (403, no existence leak
-    # beyond what the caller already typed).
-    if not can_access_student(principal, req.student_id):
+    # beyond what the caller already typed). Teacher is checked against the
+    # stored record's class below (fail closed).
+    if principal.role == "parent" and not can_access_student(
+            principal, req.student_id):
         raise _forbidden("يمكنك إنشاء تقرير طالبك فقط.")
+    _require_teacher_class(principal)
     month = _validate_month(req.month)
     transport = _require_transport()
     try:
@@ -1148,6 +1246,7 @@ def _run_pdf_batch(
 def student_pdf_batch(
     req: StudentPdfBatchRequest, principal: Principal = Depends(require_auth)
 ) -> dict[str, Any]:
+    _require_teacher_class(principal)
     month = _validate_month(req.month)
     transport = _require_transport()
     try:
@@ -1229,7 +1328,8 @@ def class_summary(
 ) -> dict[str, Any]:
     """Aggregate-only Gemini executive summary for a class/cohort."""
     _require_roles(principal, ("admin", "counselor", "teacher"))
-    if principal.role == "teacher" and principal.class_name:
+    _require_teacher_class(principal)
+    if principal.role == "teacher":
         req = req.model_copy(update={"class_name": principal.class_name})
     month = _validate_month(req.month)
     transport = _require_transport()
@@ -1428,7 +1528,9 @@ def _scope_import_result(
     if principal.unrestricted:
         return result
     records = filter_records(principal, list(result.get("records") or []))
-    return {**result, "records": records, "rows_imported": len(records)}
+    return {**result, "records": records, "rows_imported": len(records),
+            "validation": _scrub_validation(result.get("validation"),
+                                            len(records))}
 
 
 @router.post("/sheets/import", response_model=SheetsImportResponse, tags=["Google Sheets"])
@@ -1521,14 +1623,28 @@ async def sheets_import(
 def sheets_export(
     req: SheetsExportRequest, principal: Principal = Depends(require_auth)
 ) -> dict[str, Any]:
-    # Writing predictions/plans back to the sheet is staff-only.
+    # Writing predictions/plans back to the sheet is staff-only. A teacher
+    # may only export an explicit payload from their own class: the default
+    # / student_ids paths resolve against the reference cohort, not a class.
     _require_roles(principal, ("admin", "counselor", "teacher"))
+    export_students = req.students
+    if principal.role == "teacher":
+        _require_teacher_class(principal)
+        if not export_students:
+            raise _forbidden("يمكنك تصدير طلاب فصلك فقط.")
+        export_students = [
+            st for st in export_students
+            if isinstance(st, dict)
+            and record_class_name(st) == principal.class_name
+        ]
+        if not export_students:
+            raise _forbidden("يمكنك تصدير طلاب فصلك فقط.")
     model, active_info, _ = get_model_and_info(req.horizon)
     feature_cols: list[str] = active_info["features_used"]
     cat_cols: list[str] = active_info["categorical_cols"]
 
-    if req.students is not None and len(req.students) > 0:
-        raw_df = pd.DataFrame(req.students)
+    if export_students is not None and len(export_students) > 0:
+        raw_df = pd.DataFrame(export_students)
         if all(c in raw_df.columns for c in feature_cols):
             work_df = raw_df.drop(columns=["G3"], errors="ignore")
             if req.horizon == "early":
@@ -1536,7 +1652,7 @@ def sheets_export(
             scored_df = score_dataframe(work_df, model, feature_cols)
         else:
             try:
-                norm_df = normalize_batch_payload(req.students, horizon=req.horizon)
+                norm_df = normalize_batch_payload(export_students, horizon=req.horizon)
             except ValueError as exc:
                 raise APIError(
                     status_code=422,
@@ -1555,7 +1671,13 @@ def sheets_export(
             wanted = {str(s).strip() for s in req.student_ids}
             scored_df = full_scored[full_scored["student_id"].isin(wanted)].copy()
             if scored_df.empty:
-                scored_df = full_scored.sort_values("risk_probability", ascending=False).head(25)
+                # Never substitute other students for unknown ids.
+                raise APIError(
+                    status_code=404,
+                    detail="None of the requested student_ids were found.",
+                    error_code="STUDENT_NOT_FOUND",
+                    message_ar="لم يتم العثور على أي من الطلاب المطلوبين.",
+                )
         else:
             scored_df = full_scored.sort_values("risk_probability", ascending=False).head(25)
 
@@ -1680,7 +1802,7 @@ def auth_verify_code(req: AuthVerifyCodeRequest) -> dict[str, Any]:
             "رمز الدخول غير صحيح أو منتهي الصلاحية.",
         )
     role = resolve_role(email, data.get("role"), get_settings().admin_emails)
-    if not role:
+    if role not in KNOWN_ROLES:
         audit_log(
             actor=email, action="محاولة تسجيل دخول فاشلة",
             details="لا يوجد دور معيّن لهذا البريد", transport=transport,
@@ -2027,13 +2149,14 @@ def reports_ask(
     """Ask about the cohort. Staff only (aggregate + decline IDs);
     teachers are scoped to their class."""
     _require_roles(principal, ("admin", "counselor", "teacher"))
+    _require_teacher_class(principal)
     transport = _require_transport()
     try:
         records = transport.read_records("", "الطلاب")
     except GoogleSheetsError as exc:
         raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
     class_name = req.class_name
-    if principal.role == "teacher" and principal.class_name:
+    if principal.role == "teacher":
         class_name = principal.class_name
     if class_name:
         records = [r for r in records if record_class_name(r) == class_name.strip()]
@@ -2068,12 +2191,47 @@ def _webhook_list(data: dict[str, Any], *keys: str) -> list[Any]:
     return []
 
 
+def _scope_student_list(
+    principal: Principal, sid: str, transport: AppsScriptTransport
+) -> tuple[str, set[str] | None]:
+    """Scope for interventions/subject-grades list endpoints.
+
+    Returns (student_id to fetch, allowed student_ids or None for all).
+    Parent without a student_id claim gets an empty allowed set (fail
+    closed — previously sid="" fetched every student's rows). Teacher
+    without a class claim likewise; teacher with a class is filtered to
+    that class, and an explicit other-class sid is 403.
+    """
+    if principal.unrestricted:
+        return sid, None
+    if principal.role == "parent":
+        if sid and sid != principal.student_id:
+            raise _forbidden("يمكنك عرض بيانات طالبك فقط.")
+        if not principal.student_id:
+            return "", set()
+        return principal.student_id, {principal.student_id}
+    if principal.role == "teacher":
+        if not principal.class_name:
+            if sid:
+                raise _forbidden("حساب المعلم غير مرتبط بفصل؛ تواصل مع إدارة المدرسة.")
+            return "", set()
+        class_map = _class_by_student_id(transport)
+        if sid:
+            if class_map.get(sid) != principal.class_name:
+                raise _forbidden("هذا الطالب خارج فصلك المسجل.")
+            return sid, {sid}
+        own = {k for k, v in class_map.items() if v == principal.class_name}
+        return "", own
+    raise _forbidden()
+
+
 @router.post("/interventions", tags=["Interventions"])
 def create_intervention(
     req: InterventionCreateRequest, principal: Principal = Depends(require_auth)
 ) -> dict[str, Any]:
     _require_roles(principal, ("admin", "counselor", "teacher"))
     transport = _require_transport()
+    _require_teacher_owns_student(principal, transport, req.student_id)
     payload = {
         "student_id": req.student_id,
         "action": req.action,
@@ -2095,39 +2253,98 @@ def list_interventions(
     principal: Principal = Depends(require_auth),
 ) -> dict[str, Any]:
     sid = (student_id or "").strip()
-    if principal.role not in ("admin", "counselor", "teacher", "service") \
-            and principal.auth_method != "none":
-        # Parent/unknown: own student only (forced when omitted).
-        if sid and not can_access_student(principal, sid):
-            raise _forbidden("يمكنك عرض تدخلات طالبك فقط.")
-        sid = principal.student_id
     transport = _require_transport()
+    fetch_sid, allowed = _scope_student_list(principal, sid, transport)
+    if allowed is not None and not allowed:
+        return {"student_id": fetch_sid or None, "interventions": [], "count": 0}
     try:
-        data = transport.list_interventions(sid)
+        data = transport.list_interventions(fetch_sid)
     except GoogleSheetsError as exc:
         raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
     items = _webhook_list(data, "interventions", "items", "records")
-    if sid:
+    if allowed is not None:
+        items = [
+            i for i in items
+            if isinstance(i, dict)
+            and str(i.get("student_id") or "").strip() in allowed
+        ]
+    elif fetch_sid:
         items = [
             i for i in items
             if not isinstance(i, dict)
-            or str(i.get("student_id") or sid).strip() == sid
+            or str(i.get("student_id") or fetch_sid).strip() == fetch_sid
         ]
-    return {"student_id": sid or None, "interventions": items, "count": len(items)}
+    return {"student_id": fetch_sid or None, "interventions": items,
+            "count": len(items)}
+
+
+class SubjectGradeEntryRequest(SubjectGradeRequest):
+    """Subject grade + verification fields (التحقق من إدخال الدرجات).
+
+    Kept beside the grade route instead of schemas.py so the verification
+    contract lives with its endpoint. Rules live in
+    backend/core/grade_validation.py and are enforced server-side even if
+    a client skips the confirmation modal.
+    """
+
+    source_reference: str = Field(default="", max_length=300)
+    grade_raw: float | None = None
+    subject_max: float | None = None
+    confirmed: bool = False
+    confirm_duplicate: bool = False
+    confirm_reason: str = Field(default="", max_length=500)
 
 
 @router.post("/subject-grades", tags=["Subject Grades"])
 def upsert_subject_grade(
-    req: SubjectGradeRequest, principal: Principal = Depends(require_auth)
+    req: SubjectGradeEntryRequest, principal: Principal = Depends(require_auth)
 ) -> dict[str, Any]:
     _require_roles(principal, ("admin", "counselor", "teacher"))
     transport = _require_transport()
+    _require_teacher_owns_student(principal, transport, req.student_id)
+    # Duplicate + sudden-jump checks need the stored rows for this term and
+    # the previous one. Fail closed: never save a grade we could not verify.
+    try:
+        current = transport.get_subject_grades(req.student_id, req.month)
+        prev_month = previous_month(req.month)
+        previous = (
+            transport.get_subject_grades(req.student_id, prev_month)
+            if prev_month else {}
+        )
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
+    existing_rows = _webhook_list(current, "grades", "subject_grades", "items", "records")
+    previous_rows = _webhook_list(previous, "grades", "subject_grades", "items", "records")
+    check = validate_grade_entry(
+        req.model_dump(), existing_rows=existing_rows, previous_rows=previous_rows
+    )
+    if not check["ok"]:
+        codes = [e["code"] for e in check["errors"]]
+        audit_log(
+            principal=principal, action="رفض إدخال درجة مادة (تحقق)",
+            target=f"{req.student_id} / {check['subject']} / {req.month}",
+            details=f"الدرجة: {req.grade_percent:g}% — أسباب الرفض: {', '.join(codes)}",
+        )
+        conflict = any(
+            c.startswith(("DUPLICATE", "SUDDEN_JUMP")) for c in codes
+        )
+        raise APIError(
+            status_code=409 if conflict else 422,
+            detail="Grade entry verification failed: " + ", ".join(codes),
+            error_code=codes[0],
+            message_ar=" ".join(e["message_ar"] for e in check["errors"]),
+        )
     payload = {
         "student_id": req.student_id,
         "month": req.month,
-        "subject": req.subject,
+        "subject": check["subject"],
         "grade_percent": req.grade_percent,
         "teacher_notes": req.teacher_notes,
+        "source_reference": check["source_reference"],
+        "grade_raw": req.grade_raw,
+        "subject_max": req.subject_max,
+        "confirm_reason": check["confirm_reason"],
+        "verification_flags": ",".join(check["flags"]),
         "entered_by": principal.email,
         "entered_by_role": principal.role,
     }
@@ -2135,7 +2352,26 @@ def upsert_subject_grade(
         data = transport.upsert_subject_grade(payload)
     except GoogleSheetsError as exc:
         raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
-    return {**payload, **_webhook_payload(data)}
+    audit_log(
+        principal=principal,
+        action=("تصحيح درجة مادة مسجلة" if check["duplicate"]
+                else "إدخال درجة مادة"),
+        target=f"{req.student_id} / {check['subject']} / {req.month}",
+        details=(
+            f"الدرجة: {req.grade_percent:g}% — المصدر: {check['source_reference']}"
+            + (f" — تنبيهات مؤكدة: {', '.join(check['flags'])}" if check["flags"] else "")
+            + (f" — سبب التأكيد: {check['confirm_reason']}" if check["confirm_reason"] else "")
+        ),
+    )
+    return {
+        **payload,
+        **_webhook_payload(data),
+        "verification": {
+            "flags": check["flags"],
+            "duplicate": check["duplicate"],
+            "jump": check["jump"],
+        },
+    }
 
 
 @router.get("/subject-grades", tags=["Subject Grades"])
@@ -2145,29 +2381,34 @@ def get_subject_grades(
     principal: Principal = Depends(require_auth),
 ) -> dict[str, Any]:
     sid = (student_id or "").strip()
-    if principal.role not in ("admin", "counselor", "teacher", "service") \
-            and principal.auth_method != "none":
-        if sid and not can_access_student(principal, sid):
-            raise _forbidden("يمكنك عرض درجات طالبك فقط.")
-        sid = principal.student_id
     transport = _require_transport()
+    fetch_sid, allowed = _scope_student_list(principal, sid, transport)
+    if allowed is not None and not allowed:
+        return {"student_id": fetch_sid or None, "month": month,
+                "grades": [], "count": 0}
     try:
-        data = transport.get_subject_grades(sid, month or "")
+        data = transport.get_subject_grades(fetch_sid, month or "")
     except GoogleSheetsError as exc:
         raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
     grades = _webhook_list(data, "grades", "subject_grades", "items", "records")
-    if sid:
+    if allowed is not None:
+        grades = [
+            g for g in grades
+            if isinstance(g, dict)
+            and str(g.get("student_id") or "").strip() in allowed
+        ]
+    elif fetch_sid:
         grades = [
             g for g in grades
             if not isinstance(g, dict)
-            or str(g.get("student_id") or sid).strip() == sid
+            or str(g.get("student_id") or fetch_sid).strip() == fetch_sid
         ]
     if month:
         grades = [
             g for g in grades
             if not isinstance(g, dict) or str(g.get("month") or month).strip() == month
         ]
-    return {"student_id": sid or None, "month": month, "grades": grades,
+    return {"student_id": fetch_sid or None, "month": month, "grades": grades,
             "count": len(grades)}
 
 
@@ -2194,9 +2435,7 @@ def predict_explain(
     """Top-8 signed drivers for one student from the serving model.
     Parent/unknown roles may only explain their own student_id (a payload
     without student_id is a hypothetical record, as in /predict/single)."""
-    payload_sid = str(req.student.get("student_id") or "").strip()
-    if payload_sid and not can_access_student(principal, payload_sid, req.student):
-        raise _forbidden("يمكنك عرض بيانات طالبك فقط.")
+    _check_payload_student(principal, req.student)
     try:
         return explain_student(req.student, horizon=req.horizon)
     except ValueError as exc:
@@ -2233,10 +2472,11 @@ def post_intervention_impact(
     principal: Principal = Depends(require_auth),
 ) -> dict[str, Any]:
     """Risk movement between two monthly report snapshots. Parent/unknown
-    roles are forbidden; teachers are filtered to their class when the
-    section carries one (records without a class pass, the documented
-    auth.py limitation). Omit both months to discover available_months."""
+    roles are forbidden; teachers are filtered to their class via the
+    student->class lookup (fail closed). Omit both months to discover
+    available_months."""
     _require_staff(principal)
+    _require_teacher_class(principal)
     month_a = _validate_month(req.month_a) if req.month_a else None
     month_b = _validate_month(req.month_b) if req.month_b else None
     transport = _require_transport()
@@ -2255,8 +2495,16 @@ def post_intervention_impact(
             )
             return result
         raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
-    if not principal.unrestricted:
-        sections = [s for s in sections if can_access_record(principal, s)]
+    if principal.role == "teacher":
+        # Sections carry no class field, so scope via the student->class
+        # lookup; unknown/no-class students are out of scope (fail closed).
+        class_map = _class_by_student_id(transport)
+        own = {k for k, v in class_map.items() if v == principal.class_name}
+        sections = [
+            s for s in sections
+            if str(s.get("student_id") or "").strip() in own
+            or record_class_name(s) == principal.class_name
+        ]
     return intervention_impact(sections, month_a, month_b)
 
 
@@ -2301,6 +2549,7 @@ def get_model_drift(
     webhook/cohort is unavailable the response is an honest unavailable
     state (available=false + message_ar), never invented numbers."""
     _require_staff(principal)
+    _require_teacher_class(principal)
     transport = AppsScriptTransport.from_settings()
     if transport is None:
         return model_drift(None)
@@ -2329,8 +2578,9 @@ def _export_cohort(
             records = transport.read_records("", "الطلاب") or None
         except GoogleSheetsError:
             records = None
-    if records and principal.role == "teacher" and principal.class_name:
-        records = [r for r in records if record_class_name(r) == principal.class_name]
+    if records and principal.role == "teacher":
+        # Fail closed: no class claim / no class on the record = excluded.
+        records = [r for r in records if can_access_record(principal, r)]
     return records, transport
 
 
