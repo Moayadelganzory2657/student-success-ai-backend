@@ -310,6 +310,33 @@ class AppsScriptTransport:
     def upsert_contacts(self, contacts: list[dict[str, Any]]) -> dict[str, Any]:
         return self._post("upsert_contacts", contacts=contacts)
 
+    def list_contacts(self) -> list[dict[str, Any]]:
+        """All جهات_الاتصال rows (admin user management).
+
+        Requires the Apps Script ``list_contacts`` action (Code.gs reads
+        them via readContacts_); an older deployment answers
+        unknown_action, surfaced as GoogleSheetsError (502).
+        """
+        data = self._post("list_contacts")
+        contacts = data.get("contacts") or data.get("users") or []
+        return [c for c in contacts if isinstance(c, dict)]
+
+    def delete_contact(
+        self, email: str, role: str = "", student_id: str = ""
+    ) -> dict[str, Any]:
+        """Delete one جهات_الاتصال row by email+role+student_id.
+
+        Requires the Apps Script ``delete_contact`` action; role/student_id
+        are always sent (possibly empty) so the script matches exactly one
+        row — the same key upsert_contacts writes by.
+        """
+        return self._post(
+            "delete_contact",
+            email=email,
+            role=role,
+            student_id=student_id,
+        )
+
     def sync_contacts_access(self) -> dict[str, Any]:
         return self._post("sync_contacts_access")
 

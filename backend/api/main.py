@@ -25,6 +25,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
 from backend.api.schemas import (
+    AdminUserCreateRequest,
+    AdminUserPatchRequest,
     AskRequest,
     AuthRequestCodeRequest,
     AuthRequestCodeResponse,
@@ -193,7 +195,7 @@ app.add_middleware(
     allow_origins=PROD_CORS_ORIGINS if _is_prod else settings.CORS_ORIGINS,
     allow_origin_regex=PROD_CORS_ORIGIN_REGEX if _is_prod else settings.CORS_ORIGIN_REGEX,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "X-API-Key", "Authorization"],
 )
 
@@ -1294,6 +1296,426 @@ def contacts_sync_access(principal: Principal = Depends(require_auth)) -> dict[s
         transport=transport,
     )
     return result
+
+
+# --------------------------------------------------------------------------
+# Admin user management (جهات_الاتصال) — admin only (_require_admin).
+#
+# One contacts row = one user grant, keyed email+role+student_id (the
+# upsert_contacts key in Code.gs), so one email may hold several rows
+# (e.g. a parent linked to two students; login picks the highest role).
+# PATCH/DELETE therefore accept a row selector — query ?role=&student_id=
+# (PATCH also body current_role/current_student_id) — and refuse an
+# ambiguous email with 409 instead of guessing. Writes go through
+# upsert_contacts / delete_contact, then sync_contacts_access best-effort
+# (Drive sharing follows the sheet; a sync failure never undoes the write
+# and is reported as sync_access.ok=false). Every call is audit-logged.
+# Requires the Apps Script list_contacts/delete_contact actions.
+# --------------------------------------------------------------------------
+
+_ADMIN_USER_ROLES = {  # accepted spelling -> canonical Arabic (sheet value)
+    "إدارة": "إدارة", "ادارة": "إدارة", "admin": "إدارة",
+    "مرشد": "مرشد", "counselor": "مرشد", "counsellor": "مرشد",
+    "معلم": "معلم", "معلمة": "معلم", "teacher": "معلم",
+    "ولي أمر": "ولي أمر", "ولي الامر": "ولي أمر", "ولي الأمر": "ولي أمر",
+    "parent": "ولي أمر", "guardian": "ولي أمر",
+}
+_ADMIN_USER_ROLE_EN = {
+    "إدارة": "admin", "مرشد": "counselor",
+    "معلم": "teacher", "ولي أمر": "parent",
+}
+_ADMIN_USER_SCOPES = {
+    "الكل": "الكل", "all": "الكل",
+    "فصل": "فصل", "class": "فصل",
+    "طالب": "طالب", "student": "طالب",
+}
+_ADMIN_USER_SCOPE_EN = {"الكل": "all", "فصل": "class", "طالب": "student"}
+# Scope is fixed per role (role drives login/Drive access; a mismatched
+# scope would only misdescribe the grant), so it defaults and is checked.
+_ADMIN_USER_ROLE_SCOPE = {
+    "إدارة": "الكل", "مرشد": "الكل", "معلم": "فصل", "ولي أمر": "طالب",
+}
+_ADMIN_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_ADMIN_STUDENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$")
+
+
+def _admin_user_error(detail: str, message_ar: str,
+                      status_code: int = 422,
+                      error_code: str = "INVALID_USER") -> APIError:
+    return APIError(status_code, detail, error_code, message_ar)
+
+
+def _validate_admin_email(email: Any) -> str:
+    value = normalize_email(email)
+    if len(value) > 254 or not _ADMIN_EMAIL_RE.fullmatch(value):
+        raise _admin_user_error(
+            f"Invalid email: {value!r}.", "البريد الإلكتروني غير صالح.")
+    return value
+
+
+def _normalize_admin_role(role: Any) -> str:
+    value = _ADMIN_USER_ROLES.get(str(role or "").strip().lower())
+    if value is None:
+        raise _admin_user_error(
+            f"Invalid role: {role!r}.",
+            "الدور غير صالح؛ المسموح: إدارة، مرشد، معلم، ولي أمر.")
+    return value
+
+
+def _normalize_admin_scope(scope: Any, role_ar: str) -> str:
+    if scope is None or str(scope).strip() == "":
+        return _ADMIN_USER_ROLE_SCOPE[role_ar]
+    value = _ADMIN_USER_SCOPES.get(str(scope).strip().lower())
+    if value is None:
+        raise _admin_user_error(
+            f"Invalid scope: {scope!r}.",
+            "مستوى الوصول غير صالح؛ المسموح: الكل، فصل، طالب.")
+    if value != _ADMIN_USER_ROLE_SCOPE[role_ar]:
+        raise _admin_user_error(
+            f"Scope {value} does not match role {role_ar}.",
+            f"مستوى وصول «{_ADMIN_USER_ROLE_SCOPE[role_ar]}» هو المطلوب "
+            f"لدور «{role_ar}».")
+    return value
+
+
+def _validate_admin_user_fields(user: dict[str, Any]) -> dict[str, Any]:
+    """Canonical user dict, or 422. Teacher needs a class, parent a
+    student_id; fields irrelevant to the role are cleared so a role
+    change never leaves a stale class/student grant behind."""
+    email = _validate_admin_email(user.get("email"))
+    role = _normalize_admin_role(user.get("role"))
+    scope = _normalize_admin_scope(user.get("scope"), role)
+    name = str(user.get("name") or "").strip()[:120]
+    class_name = str(user.get("class_name") or "").strip()[:64]
+    student_id = str(user.get("student_id") or "").strip()
+    active_raw = user.get("active", True)
+    if isinstance(active_raw, str):
+        active = active_raw.strip().lower() in (
+            "نعم", "yes", "true", "1", "مفعّل", "مفعل")
+    else:
+        active = bool(active_raw)
+    if role == "معلم" and not class_name:
+        raise _admin_user_error(
+            "Teacher requires class_name.", "المعلم يحتاج فصلًا مرتبطًا به.")
+    if role == "ولي أمر":
+        if not student_id:
+            raise _admin_user_error(
+                "Parent requires student_id.",
+                "ولي الأمر يحتاج معرّف الطالب المرتبط به.")
+        if not _ADMIN_STUDENT_ID_RE.fullmatch(student_id):
+            raise _admin_user_error(
+                f"Invalid student_id: {student_id!r}.",
+                "معرّف الطالب غير صالح؛ المطلوب معرّف مجهول مثل STU-0001.")
+    if role != "معلم":
+        class_name = ""
+    if role != "ولي أمر":
+        student_id = ""
+    return {
+        "email": email, "name": name, "role": role, "scope": scope,
+        "active": active, "class_name": class_name,
+        "student_id": student_id,
+    }
+
+
+def _admin_user_view(user: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **user,
+        "role_en": _ADMIN_USER_ROLE_EN.get(user["role"], ""),
+        "access": user["scope"],
+        "scope_en": _ADMIN_USER_SCOPE_EN.get(user["scope"], ""),
+        "is_admin_email": user["email"] in get_settings().admin_emails,
+    }
+
+
+def _list_admin_users(transport: AppsScriptTransport) -> list[dict[str, Any]]:
+    try:
+        contacts = transport.list_contacts()
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR",
+                       exc.message_ar) from exc
+    users = []
+    for contact in contacts:
+        raw = {
+            "email": contact.get("email") or contact.get("البريد_الإلكتروني"),
+            "name": contact.get("name") or contact.get("الاسم"),
+            "role": contact.get("role") or contact.get("الدور"),
+            "scope": (contact.get("scope") or contact.get("access")
+                      or contact.get("مستوى_الوصول")),
+            "active": contact.get("active", contact.get("مفعّل", True)),
+            "class_name": contact.get("class_name") or contact.get("الفصل"),
+            "student_id": contact.get("student_id"),
+        }
+        try:
+            users.append(_validate_admin_user_fields(raw))
+        except APIError:
+            # A hand-edited sheet row must not hide every other user from
+            # the admin; surface it normalized as far as possible.
+            users.append({
+                "email": normalize_email(raw["email"]),
+                "name": str(raw["name"] or "").strip(),
+                "role": str(raw["role"] or "").strip(),
+                "scope": str(raw["scope"] or "").strip(),
+                "active": raw["active"] is True
+                or str(raw["active"]).strip() == "نعم",
+                "class_name": str(raw["class_name"] or "").strip(),
+                "student_id": str(raw["student_id"] or "").strip(),
+            })
+    return [u for u in users if u["email"]]
+
+
+def _find_admin_user(
+    users: list[dict[str, Any]], email: str,
+    role_selector: str | None, student_selector: str | None,
+) -> dict[str, Any]:
+    matches = [u for u in users if u["email"] == email]
+    if role_selector:
+        role = _normalize_admin_role(role_selector)
+        matches = [u for u in matches if u["role"] == role]
+    if student_selector is not None:
+        matches = [u for u in matches
+                   if u["student_id"] == student_selector.strip()]
+    if not matches:
+        raise _admin_user_error(
+            f"User {email} not found.", "المستخدم غير موجود.",
+            status_code=404, error_code="USER_NOT_FOUND")
+    if len(matches) > 1:
+        raise _admin_user_error(
+            f"Email {email} has {len(matches)} rows; specify role/student_id.",
+            "لهذا البريد أكثر من صف في جهات الاتصال؛ حدّد الدور أو معرّف "
+            "الطالب لاختيار الصف المقصود.",
+            status_code=409, error_code="USER_AMBIGUOUS")
+    return matches[0]
+
+
+def _guard_admin_removal(
+    principal: Principal, users_after: list[dict[str, Any]],
+    target_email: str, *, removing_admin: bool,
+) -> None:
+    """Block self-lockout and removing the last effective admin.
+
+    Effective admins = ADMIN_EMAILS (always admin at login, sheet or not)
+    plus active إدارة contacts. Deleting/deactivating/demoting the sole
+    ADMIN_EMAILS admin is blocked too: that row is the visible record of
+    the only env admin, and removing it needs an env change first.
+    """
+    if not removing_admin:
+        return
+    if principal.email and principal.email == target_email:
+        raise _admin_user_error(
+            "Admins cannot delete/deactivate/demote themselves.",
+            "لا يمكنك حذف حسابك أو تعطيله أو تخفيض دورك بنفسك.",
+            status_code=409, error_code="SELF_LOCKOUT")
+    env_admins = get_settings().admin_emails
+    if target_email in env_admins and len(env_admins) <= 1:
+        raise _admin_user_error(
+            "Cannot remove the last ADMIN_EMAILS admin.",
+            "هذا هو بريد الإدارة الوحيد في إعدادات الخادم (ADMIN_EMAILS)؛ "
+            "لا يمكن حذفه أو تعطيله أو تخفيض دوره من هنا.",
+            status_code=409, error_code="LAST_ADMIN")
+    effective_after = set(env_admins) | {
+        u["email"] for u in users_after
+        if u["role"] == "إدارة" and u["active"]
+    }
+    if not effective_after:
+        raise _admin_user_error(
+            "Cannot remove the last active admin.",
+            "لا يمكن حذف أو تعطيل أو تخفيض آخر حساب إدارة مفعّل في النظام.",
+            status_code=409, error_code="LAST_ADMIN")
+
+
+def _sync_contacts_access_best_effort(
+    transport: AppsScriptTransport,
+) -> dict[str, Any]:
+    try:
+        result = transport.sync_contacts_access()
+    except Exception as exc:  # write already landed; report, don't undo
+        return {"ok": False, "error": str(getattr(exc, "message", exc))}
+    return {"ok": True, **(result if isinstance(result, dict) else {})}
+
+
+def _upsert_admin_user(
+    transport: AppsScriptTransport, user: dict[str, Any]
+) -> None:
+    contact = {
+        "name": user["name"], "role": user["role"], "email": user["email"],
+        "student_id": user["student_id"], "class_name": user["class_name"],
+        "access": user["scope"], "active": user["active"],
+    }
+    try:
+        result = transport.upsert_contacts([contact])
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR",
+                       exc.message_ar) from exc
+    rejected = result.get("rejected") or []
+    if rejected:
+        raise _admin_user_error(
+            f"Contacts sheet rejected the user: {rejected}",
+            "رفضت ورقة جهات الاتصال حفظ هذا المستخدم؛ تحقق من البيانات.",
+            status_code=502, error_code="SHEETS_ERROR")
+
+
+def _delete_admin_user_row(
+    transport: AppsScriptTransport, user: dict[str, Any]
+) -> None:
+    try:
+        result = transport.delete_contact(
+            user["email"], role=user["role"], student_id=user["student_id"])
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR",
+                       exc.message_ar) from exc
+    if int(result.get("deleted") or 0) != 1:
+        raise _admin_user_error(
+            f"delete_contact removed {result.get('deleted')} rows.",
+            "لم يُحذف صف المستخدم من ورقة جهات الاتصال.",
+            status_code=502, error_code="SHEETS_ERROR")
+
+
+def _audit_admin_user(
+    principal: Principal, transport: AppsScriptTransport,
+    action: str, user: dict[str, Any],
+) -> None:
+    audit_log(
+        principal=principal, action=action, target=user["email"],
+        details=(f"الدور: {user['role']}، الوصول: {user['scope']}، "
+                 f"مفعّل: {'نعم' if user['active'] else 'لا'}"
+                 + (f"، الفصل: {user['class_name']}"
+                    if user["class_name"] else "")
+                 + (f"، الطالب: {user['student_id']}"
+                    if user["student_id"] else "")),
+        transport=transport,
+    )
+
+
+@router.get("/admin/users", tags=["Admin Users"])
+def admin_list_users(
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """All جهات_الاتصال users. Admin only."""
+    _require_admin(principal)
+    transport = _require_transport()
+    users = _list_admin_users(transport)
+    audit_log(
+        principal=principal, action="عرض قائمة المستخدمين",
+        details=f"عدد المستخدمين {len(users)}", transport=transport,
+    )
+    views = [_admin_user_view(u) for u in users]
+    return {"users": views, "count": len(views)}
+
+
+@router.post("/admin/users", status_code=201, tags=["Admin Users"])
+def admin_create_user(
+    req: AdminUserCreateRequest,
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Create one contacts user (email+role+student_id must be new;
+    PATCH edits an existing row). Admin only."""
+    _require_admin(principal)
+    user = _validate_admin_user_fields(req.model_dump())
+    transport = _require_transport()
+    users = _list_admin_users(transport)
+    if any(u["email"] == user["email"] and u["role"] == user["role"]
+           and u["student_id"] == user["student_id"] for u in users):
+        raise _admin_user_error(
+            f"User {user['email']} ({user['role']}) already exists.",
+            "هذا المستخدم موجود أصلًا بنفس الدور؛ عدّله بدل إضافته من جديد.",
+            status_code=409, error_code="USER_EXISTS")
+    _upsert_admin_user(transport, user)
+    sync_access = _sync_contacts_access_best_effort(transport)
+    _audit_admin_user(principal, transport, "إضافة مستخدم", user)
+    return {"user": _admin_user_view(user), "sync_access": sync_access}
+
+
+@router.patch("/admin/users/{email}", tags=["Admin Users"])
+def admin_patch_user(
+    email: str,
+    req: AdminUserPatchRequest,
+    role: str | None = Query(default=None),
+    student_id: str | None = Query(default=None),
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Partially update one contacts row (role/scope/active/name/class/
+    student). A role/student change moves the row to its new
+    email+role+student_id key (upsert new, delete old). Admin only."""
+    _require_admin(principal)
+    target_email = _validate_admin_email(email)
+    if req.email and _validate_admin_email(req.email) != target_email:
+        raise _admin_user_error(
+            "Email is immutable via PATCH.",
+            "لا يمكن تغيير البريد الإلكتروني بالتعديل؛ احذف المستخدم "
+            "وأضفه بالبريد الجديد.")
+    transport = _require_transport()
+    users = _list_admin_users(transport)
+    current = _find_admin_user(
+        users, target_email,
+        req.current_role or role,
+        req.current_student_id if req.current_student_id is not None
+        else student_id,
+    )
+    merged = dict(current)
+    updates = req.model_dump(exclude_unset=True)
+    for field in ("name", "role", "scope", "active",
+                  "class_name", "student_id"):
+        if field in updates and updates[field] is not None:
+            merged[field] = updates[field]
+    # Role changed without an explicit scope: scope follows the new role.
+    if "role" in updates and "scope" not in updates:
+        merged["scope"] = None
+    user = _validate_admin_user_fields(merged)
+    removing_admin = (
+        (current["role"] == "إدارة" or target_email
+         in get_settings().admin_emails)
+        and (user["role"] != "إدارة" or not user["active"])
+        and (current["active"] or target_email
+             in get_settings().admin_emails)
+    )
+    users_after = [u for u in users if u is not current] + [user]
+    _guard_admin_removal(
+        principal, users_after, target_email,
+        removing_admin=bool(removing_admin))
+    if any(u is not current and u["email"] == user["email"]
+           and u["role"] == user["role"]
+           and u["student_id"] == user["student_id"] for u in users):
+        raise _admin_user_error(
+            f"User {user['email']} ({user['role']}) already exists.",
+            "يوجد صف آخر بنفس البريد والدور؛ لا يمكن دمج الصفين بالتعديل.",
+            status_code=409, error_code="USER_EXISTS")
+    _upsert_admin_user(transport, user)
+    if (user["role"], user["student_id"]) != (
+            current["role"], current["student_id"]):
+        _delete_admin_user_row(transport, current)
+    sync_access = _sync_contacts_access_best_effort(transport)
+    _audit_admin_user(principal, transport, "تعديل مستخدم", user)
+    return {"user": _admin_user_view(user), "sync_access": sync_access}
+
+
+@router.delete("/admin/users/{email}", tags=["Admin Users"])
+def admin_delete_user(
+    email: str,
+    role: str | None = Query(default=None),
+    student_id: str | None = Query(default=None),
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Delete one contacts row (selector query params when the email has
+    several rows). Admin only."""
+    _require_admin(principal)
+    target_email = _validate_admin_email(email)
+    transport = _require_transport()
+    users = _list_admin_users(transport)
+    current = _find_admin_user(users, target_email, role, student_id)
+    removing_admin = (
+        current["role"] == "إدارة" and current["active"]
+    ) or target_email in get_settings().admin_emails
+    _guard_admin_removal(
+        principal, [u for u in users if u is not current], target_email,
+        removing_admin=bool(removing_admin))
+    _delete_admin_user_row(transport, current)
+    sync_access = _sync_contacts_access_best_effort(transport)
+    _audit_admin_user(principal, transport, "حذف مستخدم", current)
+    return {
+        "deleted": True, "email": current["email"],
+        "role": current["role"], "student_id": current["student_id"],
+        "sync_access": sync_access,
+    }
 
 
 @router.post("/reports/send-monthly-emails", tags=["Contacts & Email"])

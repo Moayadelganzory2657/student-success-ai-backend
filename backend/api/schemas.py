@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 STUDENT_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$"
 MONTH_PATTERN = r"^\d{4}-(0[1-9]|1[0-2])$"
@@ -462,3 +462,97 @@ class SubjectGradeRequest(BaseModel):
     subject: str = Field(min_length=1, max_length=128)
     grade_percent: float = Field(ge=0, le=100)
     teacher_notes: str = Field(default="", max_length=1000)
+
+
+# --- Admin user management (جهات_الاتصال) ----------------------------------
+# Role/scope values are validated in api/main.py (Arabic error messages):
+# role إدارة/مرشد/معلم/ولي أمر, scope الكل/فصل/طالب (English aliases accepted
+# and stored in Arabic, matching the contacts sheet).
+
+def _parse_active(value: object) -> object:
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("نعم", "yes", "true", "1", "مفعّل", "مفعل"):
+            return True
+        if text in ("لا", "no", "false", "0", "معطّل", "معطل"):
+            return False
+    return value
+
+
+class AdminUserCreateRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    email: str = Field(max_length=254)
+    name: str = Field(
+        default="", max_length=120,
+        validation_alias=AliasChoices("name", "الاسم"),
+    )
+    role: str = Field(
+        max_length=64, validation_alias=AliasChoices("role", "الدور"),
+    )
+    scope: str | None = Field(
+        default=None, max_length=64,
+        validation_alias=AliasChoices(
+            "scope", "access", "access_level", "مستوى_الوصول"),
+    )
+    active: bool = Field(
+        default=True, validation_alias=AliasChoices("active", "مفعّل"),
+    )
+    class_name: str = Field(
+        default="", max_length=64,
+        validation_alias=AliasChoices("class_name", "class", "الفصل"),
+    )
+    student_id: str = Field(
+        default="", max_length=64,
+        validation_alias=AliasChoices("student_id", "student"),
+    )
+
+    @field_validator("active", mode="before")
+    @classmethod
+    def _active(cls, value: object) -> object:
+        return _parse_active(value)
+
+
+class AdminUserPatchRequest(BaseModel):
+    """Partial update; omitted fields keep their stored values.
+
+    ``current_role`` / ``current_student_id`` (or the role/student_id query
+    params) select which contacts row to patch when one email has several
+    rows (e.g. a parent linked to two students). ``email`` itself is
+    immutable here — delete + create to change it.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    email: str | None = Field(default=None, max_length=254)
+    name: str | None = Field(
+        default=None, max_length=120,
+        validation_alias=AliasChoices("name", "الاسم"),
+    )
+    role: str | None = Field(
+        default=None, max_length=64,
+        validation_alias=AliasChoices("role", "الدور"),
+    )
+    scope: str | None = Field(
+        default=None, max_length=64,
+        validation_alias=AliasChoices(
+            "scope", "access", "access_level", "مستوى_الوصول"),
+    )
+    active: bool | None = Field(
+        default=None, validation_alias=AliasChoices("active", "مفعّل"),
+    )
+    class_name: str | None = Field(
+        default=None, max_length=64,
+        validation_alias=AliasChoices("class_name", "class", "الفصل"),
+    )
+    student_id: str | None = Field(
+        default=None, max_length=64,
+        validation_alias=AliasChoices("student_id", "student"),
+    )
+    current_role: str | None = Field(default=None, max_length=64)
+    current_student_id: str | None = Field(default=None, max_length=64)
+
+    @field_validator("active", mode="before")
+    @classmethod
+    def _active(cls, value: object) -> object:
+        return _parse_active(value)
