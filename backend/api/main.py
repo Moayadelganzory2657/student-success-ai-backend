@@ -41,6 +41,9 @@ from backend.api.schemas import (
     MonthlyRunRequest,
     PublicationExportRequest,
     ResearchExportRequest,
+    StructureClassCreateRequest,
+    StructureStaffCreateRequest,
+    StructureStaffPatchRequest,
     SubjectGradeRequest,
     TaskCreateRequest,
     TaskPatchRequest,
@@ -159,6 +162,15 @@ from backend.core.tasks import (
     now_iso,
     present_task,
 )
+from backend.core.notifications import (
+    KIND_AR as NOTIFICATION_KIND_AR,
+    PERSISTENCE_NOTICE_AR as NOTIFICATIONS_NOTICE_AR,
+    derive_notifications,
+    encode_read_event,
+    is_notification_event,
+    read_ids_for,
+)
+from backend.core.structure import build_structure, infer_grade
 from backend.core.result_extraction import (
     ALLOWED_MIME_TYPES,
     MAX_EXTRACT_BYTES,
@@ -2477,6 +2489,7 @@ def dashboard_summary(
                      if can_view_task(principal, t)]
             interventions = [
                 r for r in rows if not is_task_event(r)
+                and not is_notification_event(r)
                 and _in_scope(str(r.get("student_id") or "").strip())
             ]
         except Exception as exc:
@@ -2991,6 +3004,8 @@ def list_interventions(
     except GoogleSheetsError as exc:
         raise APIError(exc.status_code, exc.message, "SHEETS_ERROR", exc.message_ar) from exc
     items = _webhook_list(data, "interventions", "items", "records")
+    # Notification read receipts are system events, not interventions.
+    items = [i for i in items if not is_notification_event(i)]
     if allowed is not None:
         items = [
             i for i in items
@@ -4683,6 +4698,399 @@ def automation_decide(
         "message_ar": f"اعتُمد الطلب وبانتظار تشغيل يدوي: {reason_ar}",
         "next_step_ar": next_step_ar,
         "ephemeral_notice_ar": EPHEMERAL_NOTICE_AR,
+    }
+
+
+
+# --------------------------------------------------------------------------
+# Notifications (الإشعارات) — derived from real stored events (audit /
+# interventions / report sections / high-risk students / tasks due) with
+# deterministic ids; read state persists per user as receipt rows in the
+# interventions sheet (backend/core/notifications.py). Role-filtered,
+# fail closed: admin/counselor all (audit events admin only), teacher own
+# class + assigned tasks, parent own child only.
+# --------------------------------------------------------------------------
+
+def _collect_notifications(
+    principal: Principal, transport: AppsScriptTransport | None
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Derived notifications with read flags + per-source Arabic errors.
+
+    Graceful like the dashboard: each source degrades independently
+    instead of failing the whole list.
+    """
+    from datetime import datetime, timezone
+
+    errors: dict[str, str] = {}
+    if transport is None:
+        return [], {"sheets": "رابط مزامنة جداول البيانات غير مضبوط على الخادم."}
+    students: list[dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
+    reports: list[dict[str, Any]] = []
+    audit_entries: list[dict[str, Any]] = []
+    try:
+        students = transport.read_records("", "الطلاب")
+    except Exception as exc:
+        errors["students"] = _dashboard_error_ar(exc)
+    try:
+        rows = _fetch_intervention_rows(transport)
+    except Exception as exc:
+        errors["interventions"] = _dashboard_error_ar(exc)
+    try:
+        reports = [s for s in transport.get_all_report_sections()
+                   if isinstance(s, dict)]
+    except Exception as exc:
+        errors["report_sections"] = _dashboard_error_ar(exc)
+    if principal.auth_method == "none" or principal.role == "admin":
+        try:
+            audit_entries = transport.get_audit(100)
+        except Exception as exc:
+            errors["audit"] = _dashboard_error_ar(exc)
+    items = derive_notifications(
+        principal, students=students, intervention_rows=rows,
+        report_sections=reports, audit_entries=audit_entries,
+        today=datetime.now(timezone.utc).date(),
+    )
+    read_ids = read_ids_for(rows, principal.email)
+    for item in items:
+        item["read"] = item["id"] in read_ids
+    return items, errors
+
+
+@router.get("/notifications", tags=["Notifications"])
+def list_notifications(
+    limit: int = Query(50, ge=1, le=200),
+    unread_only: bool = Query(False),
+    kind: str | None = Query(None),
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Role-filtered notifications, newest first, with unread count."""
+    if kind is not None and kind not in NOTIFICATION_KIND_AR:
+        raise APIError(
+            422, f"Invalid notification kind: {kind!r}.",
+            "INVALID_NOTIFICATION_KIND",
+            "نوع الإشعار غير صالح؛ المسموح: خطورة عالية، تدخل، تقرير "
+            "شهري، مهمة مستحقة، سجل التدقيق.")
+    transport = AppsScriptTransport.from_settings()
+    items, errors = _collect_notifications(principal, transport)
+    unread_count = sum(1 for i in items if not i["read"])
+    filtered = [i for i in items if kind is None or i["kind"] == kind]
+    if unread_only:
+        filtered = [i for i in filtered if not i["read"]]
+    page = filtered[:limit]
+    return {
+        "notifications": page,
+        "count": len(page),
+        "total": len(filtered),
+        "unread_count": unread_count,
+        "errors": errors,
+        "persistence_notice_ar": NOTIFICATIONS_NOTICE_AR,
+    }
+
+
+def _append_read_receipt(
+    transport: AppsScriptTransport, principal: Principal,
+    notification_ids: list[str],
+) -> None:
+    try:
+        transport.add_intervention(
+            encode_read_event(principal.email, notification_ids, now_iso()))
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR",
+                       exc.message_ar) from exc
+
+
+@router.post("/notifications/read-all", tags=["Notifications"])
+def read_all_notifications(
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Mark every currently-visible notification read for this user only."""
+    transport = _require_transport()
+    items, errors = _collect_notifications(principal, transport)
+    unread_ids = [i["id"] for i in items if not i["read"]]
+    if unread_ids:
+        _append_read_receipt(transport, principal, unread_ids)
+    return {
+        "read_all": True,
+        "marked_read": len(unread_ids),
+        "unread_count": 0,
+        "errors": errors,
+    }
+
+
+@router.post("/notifications/{notification_id}/read", tags=["Notifications"])
+def read_notification(
+    notification_id: str,
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Mark one notification read. The id must be visible to the caller
+    (404 otherwise — another role's event cannot be probed or marked)."""
+    transport = _require_transport()
+    items, _errors = _collect_notifications(principal, transport)
+    target = next(
+        (i for i in items if i["id"] == notification_id.strip()), None)
+    if target is None:
+        raise APIError(
+            404, f"Notification {notification_id} not found.",
+            "NOTIFICATION_NOT_FOUND", "الإشعار المطلوب غير موجود.")
+    already_read = bool(target["read"])
+    if not already_read:
+        _append_read_receipt(transport, principal, [target["id"]])
+    unread_count = sum(
+        1 for i in items if not i["read"] and i["id"] != target["id"])
+    return {
+        "id": target["id"],
+        "read": True,
+        "already_read": already_read,
+        "unread_count": unread_count,
+    }
+
+
+# --------------------------------------------------------------------------
+# School structure (الهيكل المدرسي) — grades/classes/teachers/supervisors
+# derived from students + contacts (backend/core/structure.py).
+# GET: admin/counselor full; teacher own class only; parent 403.
+# Admin CRUD: teachers/supervisors via the contacts upsert/delete (the
+# same rows admin user management edits, with the same lockout guards);
+# a class is created by assigning its teacher. Class rename/delete and
+# grade entities have no durable sheet representation, so they are not
+# offered (disclosed, never faked).
+# --------------------------------------------------------------------------
+
+@router.get("/structure", tags=["Structure"])
+def get_structure(
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Grades -> classes (counts + linked teachers) and staff lists."""
+    _require_roles(principal, ("admin", "counselor", "teacher"))
+    transport = _require_transport()
+    try:
+        students = transport.read_records("", "الطلاب")
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR",
+                       exc.message_ar) from exc
+    try:
+        contacts = transport.list_contacts()
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR",
+                       exc.message_ar) from exc
+    only_class = None
+    if principal.role == "teacher":
+        _require_teacher_class(principal)
+        only_class = principal.class_name
+    structure = build_structure(students, contacts, only_class=only_class)
+    return {
+        **structure,
+        "scope": {
+            "role": principal.role,
+            "role_ar": ROLE_AR.get(principal.role, principal.role),
+            "class_name": principal.class_name,
+        },
+    }
+
+
+def _structure_staff_user(
+    kind: str, email: Any, name: Any, class_name: Any, active: Any
+) -> dict[str, Any]:
+    """Canonical contacts user for a teacher (معلم) or supervisor (إدارة)."""
+    role_ar = "معلم" if kind == "teachers" else "إدارة"
+    return _validate_admin_user_fields({
+        "email": email, "name": name, "role": role_ar,
+        "class_name": class_name if kind == "teachers" else "",
+        "active": active,
+    })
+
+
+def _find_structure_staff(
+    transport: AppsScriptTransport, kind: str, email: str
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    role_ar = "معلم" if kind == "teachers" else "إدارة"
+    users = _list_admin_users(transport)
+    current = _find_admin_user(users, email, role_ar, "")
+    return users, current
+
+
+def _structure_create_staff(
+    kind: str, req: StructureStaffCreateRequest, principal: Principal
+) -> dict[str, Any]:
+    _require_admin(principal)
+    user = _structure_staff_user(
+        kind, req.email, req.name, req.class_name, req.active)
+    transport = _require_transport()
+    users = _list_admin_users(transport)
+    if any(u["email"] == user["email"] and u["role"] == user["role"]
+           for u in users):
+        raise _admin_user_error(
+            f"User {user['email']} ({user['role']}) already exists.",
+            "هذا المستخدم موجود أصلًا بنفس الدور؛ عدّله بدل إضافته من جديد.",
+            status_code=409, error_code="USER_EXISTS")
+    _upsert_admin_user(transport, user)
+    sync_access = _sync_contacts_access_best_effort(transport)
+    _audit_admin_user(
+        principal, transport,
+        "إضافة معلم (الهيكل)" if kind == "teachers"
+        else "إضافة مشرف (الهيكل)", user)
+    return {"user": _admin_user_view(user), "sync_access": sync_access}
+
+
+def _structure_patch_staff(
+    kind: str, email: str, req: StructureStaffPatchRequest,
+    principal: Principal,
+) -> dict[str, Any]:
+    _require_admin(principal)
+    target_email = _validate_admin_email(email)
+    transport = _require_transport()
+    users, current = _find_structure_staff(transport, kind, target_email)
+    merged = dict(current)
+    updates = req.model_dump(exclude_unset=True)
+    for field in ("name", "class_name", "active"):
+        if field in updates and updates[field] is not None:
+            merged[field] = updates[field]
+    user = _validate_admin_user_fields(merged)
+    if kind == "supervisors":
+        removing_admin = (
+            (current["role"] == "إدارة"
+             or target_email in get_settings().admin_emails)
+            and not user["active"]
+            and (current["active"]
+                 or target_email in get_settings().admin_emails)
+        )
+        _guard_admin_removal(
+            principal,
+            [u for u in users if u is not current] + [user],
+            target_email, removing_admin=bool(removing_admin))
+    _upsert_admin_user(transport, user)
+    sync_access = _sync_contacts_access_best_effort(transport)
+    _audit_admin_user(
+        principal, transport,
+        "تعديل معلم (الهيكل)" if kind == "teachers"
+        else "تعديل مشرف (الهيكل)", user)
+    return {"user": _admin_user_view(user), "sync_access": sync_access}
+
+
+def _structure_delete_staff(
+    kind: str, email: str, principal: Principal
+) -> dict[str, Any]:
+    _require_admin(principal)
+    target_email = _validate_admin_email(email)
+    transport = _require_transport()
+    users, current = _find_structure_staff(transport, kind, target_email)
+    if kind == "supervisors":
+        removing_admin = (
+            current["role"] == "إدارة" and current["active"]
+        ) or target_email in get_settings().admin_emails
+        _guard_admin_removal(
+            principal, [u for u in users if u is not current],
+            target_email, removing_admin=bool(removing_admin))
+    _delete_admin_user_row(transport, current)
+    sync_access = _sync_contacts_access_best_effort(transport)
+    _audit_admin_user(
+        principal, transport,
+        "حذف معلم (الهيكل)" if kind == "teachers"
+        else "حذف مشرف (الهيكل)", current)
+    return {
+        "deleted": True, "email": current["email"],
+        "role": current["role"], "class_name": current["class_name"],
+        "sync_access": sync_access,
+    }
+
+
+@router.post("/structure/teachers", status_code=201, tags=["Structure"])
+def structure_create_teacher(
+    req: StructureStaffCreateRequest,
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Add a teacher linked to a class (admin only, contacts upsert)."""
+    return _structure_create_staff("teachers", req, principal)
+
+
+@router.patch("/structure/teachers/{email}", tags=["Structure"])
+def structure_patch_teacher(
+    email: str, req: StructureStaffPatchRequest,
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Edit a teacher's name/class/active (admin only)."""
+    return _structure_patch_staff("teachers", email, req, principal)
+
+
+@router.delete("/structure/teachers/{email}", tags=["Structure"])
+def structure_delete_teacher(
+    email: str, principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Remove a teacher contact (admin only)."""
+    return _structure_delete_staff("teachers", email, principal)
+
+
+@router.post("/structure/supervisors", status_code=201, tags=["Structure"])
+def structure_create_supervisor(
+    req: StructureStaffCreateRequest,
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Add a supervisor (مشرف = إدارة role). Admin only — this grants
+    full admin access at login, and is audit-logged."""
+    return _structure_create_staff("supervisors", req, principal)
+
+
+@router.patch("/structure/supervisors/{email}", tags=["Structure"])
+def structure_patch_supervisor(
+    email: str, req: StructureStaffPatchRequest,
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Edit a supervisor's name/active (admin only, lockout-guarded)."""
+    return _structure_patch_staff("supervisors", email, req, principal)
+
+
+@router.delete("/structure/supervisors/{email}", tags=["Structure"])
+def structure_delete_supervisor(
+    email: str, principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Remove a supervisor contact (admin only, lockout-guarded)."""
+    return _structure_delete_staff("supervisors", email, principal)
+
+
+@router.post("/structure/classes", status_code=201, tags=["Structure"])
+def structure_create_class(
+    req: StructureClassCreateRequest,
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """Create a class by assigning its teacher (admin only).
+
+    The class then appears in GET /structure with student_count 0. If
+    the teacher already exists, they are moved to the new class.
+    """
+    _require_admin(principal)
+    class_name = req.name.strip()
+    if not class_name:
+        raise _admin_user_error(
+            "Class name is required.", "اسم الفصل مطلوب.")
+    user = _structure_staff_user(
+        "teachers", req.teacher_email, req.teacher_name, class_name, True)
+    transport = _require_transport()
+    users = _list_admin_users(transport)
+    existing = next(
+        (u for u in users
+         if u["email"] == user["email"] and u["role"] == "معلم"), None)
+    if existing and not user["name"]:
+        user["name"] = existing["name"]
+    _upsert_admin_user(transport, user)
+    sync_access = _sync_contacts_access_best_effort(transport)
+    _audit_admin_user(principal, transport, "إنشاء فصل (الهيكل)", user)
+    return {
+        "class": {
+            "name": class_name,
+            "grade": infer_grade(class_name) or "غير محدد",
+            "student_count": 0,
+            "teachers": [{
+                "email": user["email"], "name": user["name"],
+                "active": user["active"],
+            }],
+        },
+        "teacher": _admin_user_view(user),
+        "moved_existing_teacher": existing is not None,
+        "sync_access": sync_access,
+        "notes_ar": (
+            "أُنشئ الفصل بربط معلمه به؛ يظهر في الهيكل بعدد طلاب صفر "
+            "حتى يُسند إليه طلاب من جدول البيانات."),
     }
 
 

@@ -670,3 +670,54 @@ class TaskPatchRequest(_TaskFields):
         default=None, max_length=64,
         validation_alias=AliasChoices("class_name", "class", "الفصل"),
     )
+
+
+class StructureStaffCreateRequest(BaseModel):
+    """Create a teacher/supervisor contact (structure admin CRUD)."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    email: str = Field(max_length=254)
+    name: str = Field(
+        default="", max_length=120,
+        validation_alias=AliasChoices("name", "الاسم"),
+    )
+    class_name: str = Field(
+        default="", max_length=64,
+        validation_alias=AliasChoices("class_name", "class", "الفصل"),
+    )
+    active: bool = True
+
+
+class StructureStaffPatchRequest(BaseModel):
+    """Partial staff update; omitted fields keep stored values."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    name: str | None = Field(
+        default=None, max_length=120,
+        validation_alias=AliasChoices("name", "الاسم"),
+    )
+    class_name: str | None = Field(
+        default=None, max_length=64,
+        validation_alias=AliasChoices("class_name", "class", "الفصل"),
+    )
+    active: bool | None = None
+
+
+class StructureClassCreateRequest(BaseModel):
+    """Create a class by assigning its teacher (contacts upsert).
+
+    A class with no students and no teacher has nowhere durable to live
+    in the sheet, so a teacher is required; the class then appears in
+    GET /structure with student_count 0 until students join it.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    name: str = Field(
+        min_length=1, max_length=64,
+        validation_alias=AliasChoices("name", "class_name", "class", "الفصل"),
+    )
+    teacher_email: str = Field(max_length=254)
+    teacher_name: str = Field(default="", max_length=120)
