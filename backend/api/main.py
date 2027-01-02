@@ -98,6 +98,7 @@ from backend.core.arabic import (
     horizon_label_ar,
     ROLE_AR,
     normalize_horizon,
+    normalize_plan_status,
     normalize_risk_level,
     risk_label_ar,
     subject_label_ar,
@@ -3805,6 +3806,128 @@ def get_student_archive(
             "months": len(risk_history),
         },
         "errors": errors,
+    }
+
+
+# --------------------------------------------------------------------------
+# Reports library (مكتبة التقارير): every monthly report section joined
+# with its student record, RBAC-scoped like the other list endpoints
+# --------------------------------------------------------------------------
+
+_REPORTS_DRIVE_FOLDER_URL = (
+    "https://drive.google.com/drive/folders/"
+    "1R-9w3_QyLf9kbcHeP-tNY9dwNQdlPhFR"
+)
+
+
+@router.get("/reports/library", tags=["Reports & AI"])
+def reports_library(
+    principal: Principal = Depends(require_auth),
+) -> dict[str, Any]:
+    """مكتبة التقارير الشهرية: one item per student+month (latest section
+    wins), joined with the student record for name/class/PDF link.
+
+    Scope: admin/counselor all; teacher own class only (no class claim =
+    empty, fail closed); parent own child only (no student claim = empty).
+    Unauthenticated callers get 401 from require_auth. Summary counts are
+    computed from the scoped, deduped items only (no cohort leak).
+    """
+    transport = _require_transport()
+    try:
+        records = transport.read_records("", "الطلاب")
+        sections = transport.get_all_report_sections()
+    except GoogleSheetsError as exc:
+        raise APIError(exc.status_code, exc.message, "SHEETS_ERROR",
+                       exc.message_ar) from exc
+
+    students: dict[str, dict[str, Any]] = {}
+    for record in records or []:
+        if not isinstance(record, dict):
+            continue
+        sid = str(record.get("student_id") or "").strip()
+        if sid:
+            students[sid] = record
+
+    def _in_scope(student_id: str, class_name: str) -> bool:
+        if principal.unrestricted:
+            return True
+        if principal.role == "teacher":
+            return bool(principal.class_name) and \
+                class_name == principal.class_name
+        if principal.role == "parent":
+            return bool(principal.student_id) and \
+                student_id == principal.student_id
+        return False  # unknown role: fail closed
+
+    latest: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
+    for raw in _archive_items(sections, "sections", "items", "records"):
+        sid = str(raw.get("student_id") or "").strip()
+        month = _archive_month(raw.get("month"))
+        if not sid or not month:
+            continue
+        student = students.get(sid, {})
+        # The joined record's class governs scope; the section's own
+        # class_name is only a fallback for a student missing from الطلاب.
+        class_name = record_class_name(student) or \
+            record_class_name(raw)
+        if not _in_scope(sid, class_name):
+            continue
+        meta = _archive_meta(raw.get("meta"))
+        pdf_url = str(
+            raw.get("pdf_url") or raw.get("pdf_report_url")
+            or raw.get("تقرير_PDF") or meta.get("pdf_url")
+            or meta.get("pdf_report_url")
+            or student.get("تقرير_PDF") or student.get("pdf_report_url")
+            or student.get("pdf_url") or ""
+        ).strip()
+        try:
+            risk_percent: float | None = float(raw.get("risk_percent"))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            risk_percent = None
+        risk_level = normalize_risk_level(raw.get("risk_level")) \
+            if str(raw.get("risk_level") or "").strip() else ""
+        item = {
+            "student_id": sid,
+            "student_name": str(
+                student.get("الاسم") or student.get("name")
+                or student.get("student_name") or raw.get("student_name")
+                or raw.get("الاسم") or raw.get("name") or ""
+            ).strip(),
+            "class_name": class_name,
+            "month": month,
+            "risk_level": risk_level,
+            "risk_level_ar": risk_label_ar(risk_level) if risk_level else "",
+            "risk_percent": risk_percent,
+            "plan_status": normalize_plan_status(
+                raw.get("plan_status") or raw.get("حالة_الخطة")
+                or meta.get("plan_status") or ""
+            ),
+            "pdf_url": pdf_url,
+            "pdf_name": f"تقرير-{sid}-{month}.pdf",
+            "drive_folder_url": _REPORTS_DRIVE_FOLDER_URL,
+        }
+        generated_at = str(raw.get("generated_at") or "")
+        key = (sid, month)
+        # Latest per student+month; ties (incl. no timestamp) keep the
+        # later row, matching the archive's latest-wins dedupe.
+        if key not in latest or generated_at >= latest[key][0]:
+            latest[key] = (generated_at, item)
+
+    items = [item for _, item in latest.values()]
+    items.sort(key=lambda i: (i["class_name"], i["student_name"],
+                              i["student_id"]))
+    items.sort(key=lambda i: i["month"], reverse=True)  # newest month first
+    summary = {
+        "total": len(items),
+        "with_pdf": sum(1 for i in items if i["pdf_url"]),
+        "months": len({i["month"] for i in items}),
+        "classes": len({i["class_name"] for i in items if i["class_name"]}),
+        "students": len({i["student_id"] for i in items}),
+    }
+    return {
+        "items": items,
+        "summary": summary,
+        "drive_folder_url": _REPORTS_DRIVE_FOLDER_URL,
     }
 
 
